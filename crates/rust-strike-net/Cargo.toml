@@ -1,0 +1,8 @@
+[package]
+name = "rust-strike-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rust-strike-core = { path = "../rust-strike-core" }
+glam = "0.30"

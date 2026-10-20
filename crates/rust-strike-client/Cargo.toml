@@ -1,0 +1,33 @@
+[package]
+name = "rust-strike-client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rust-strike-core = { path = "../rust-strike-core" }
+rust-strike-net = { path = "../rust-strike-net" }
+glam = "0.30"
+crossbeam-channel = "0.5"
+
+[dependencies.bevy]
+version = "0.17"
+default-features = false
+features = [
+    "bevy_asset",
+    "bevy_winit",
+    "bevy_state",
+    "bevy_render",
+    "bevy_core_pipeline",
+    "bevy_sprite",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_pbr",
+    "multi_threaded",
+    "png",
+    "tonemapping_luts",
+    "smaa_luts",
+    "ktx2",
+    "zstd_rust",
+    "hdr",
+]

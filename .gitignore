@@ -1,0 +1,24 @@
+# --- Rust / Cargo ---
+target
+**/*.rs.bk
+
+# --- Скриншоты (F12) и отладочные кадры ---
+screenshot_*.png
+client_frame_*.png
+
+# --- Логи ---
+*.log
+
+# --- Локальные конфиги игры (config.cfg / autoexec.cfg) ---
+/cfg/
+
+# --- Редакторы и IDE ---
+.vscode/
+.idea/
+.zcode/
+
+# --- Операционные системы ---
+.DS_Store
+Thumbs.db
+desktop.ini
+target/

@@ -1,0 +1,11 @@
+[package]
+name = "rust-strike-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rust-strike-core = { path = "../rust-strike-core" }
+rust-strike-net = { path = "../rust-strike-net" }
+
+[dev-dependencies]
+glam = "0.30"
