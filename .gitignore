@@ -5,6 +5,7 @@ target
 # --- Скриншоты (F12) и отладочные кадры ---
 screenshot_*.png
 client_frame_*.png
+frame_p*.png
 
 # --- Логи ---
 *.log
