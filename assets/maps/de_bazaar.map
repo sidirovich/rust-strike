@@ -1,87 +1,194 @@
-// de_bazaar — original map for rust-strike
-// Layout inspired by classic two-site defusal maps: T spawn (south, +z),
-// CT spawn (north, -z), three lanes (B | mid | A), bomb sites A (NE) / B (NW).
-// Units: Hammer units (1u ~= 1.9 cm). Coordinate order: x y z (y = up).
+// de_bazaar — rust-strike map, BattleBit-style modular block architecture
+// Layout: T spawn (south, +z), CT spawn (north, -z), lanes B | mid | A,
+// bomb sites A (NE) / B (NW). Buildings have doorways, windows, walkable
+// roofs with stair access. Units: Hammer (1u ~= 1.9cm). Order: x y z (y up).
 
 map de_bazaar
 
-// ground
+// ======================= ground & perimeter =======================
 brush floor -2100 -64 -1500 2100 0 1500
+brush wall -2032 0 -1500 -2000 240 1500
+brush wall 2000 0 -1500 2032 240 1500
+brush wall -2032 0 1400 2032 240 1432
+brush wall -2032 0 -1432 2032 240 -1400
 
-// boundary walls
-brush wall -2032 0 -1500 -2000 256 1500
-brush wall 2000 0 -1500 2032 256 1500
-brush wall -2032 0 1400 2032 256 1432
-brush wall -2032 0 -1432 2032 256 -1400
+// ======================= MID building "Market" =====================
+// footprint x -260..260, z -170..170, h 160 + roof
+// north wall (towards CT) with doorway x -48..48
+brush wall -260 0 -170 -48 160 -138
+brush wall 48 0 -170 260 160 -138
+brush wall -48 128 -170 48 160 -138
+// south wall (towards T) with doorway x -48..48
+brush wall -260 0 138 -48 160 170
+brush wall 48 0 138 260 160 170
+brush wall -48 128 138 48 160 170
+// west wall x -260..-228 with two windows (sill 64, top 112)
+brush wall -260 0 -138 -228 160 -90
+brush wall -260 0 -90 -228 64 -40
+brush wall -260 112 -90 -228 160 -40
+brush wall -260 0 -40 -228 160 40
+brush wall -260 0 40 -228 64 90
+brush wall -260 112 40 -228 160 90
+brush wall -260 0 90 -228 160 138
+// east wall mirrored
+brush wall 228 0 -138 260 160 -90
+brush wall 228 0 -90 260 64 -40
+brush wall 228 112 -90 260 160 -40
+brush wall 228 0 -40 260 160 40
+brush wall 228 0 40 260 64 90
+brush wall 228 112 40 260 160 90
+brush wall 228 0 90 260 160 138
+// roof (walkable)
+brush roof -260 160 -170 260 172 170
+// interior cover
+brush crate -150 0 -60 -86 64 4
+brush crate -150 64 -60 -86 128 4
+brush crate 86 0 20 150 64 84
 
-// divider mid <-> A lane (gaps: z -400..-100 connector, z 500..800 entry)
-brush wall 600 0 -700 664 256 -400
-brush wall 600 0 -100 664 256 500
-brush wall 600 0 800 664 256 900
+// ======================= divider mid <-> A lane ====================
+// gaps: connector door z -400..-100, entry z 500..800
+brush wall 600 0 -700 632 160 -400
+brush wall 600 0 -100 632 160 500
+brush wall 600 0 800 632 160 900
 
-// divider mid <-> B lane (gaps: z -100..200 connector, z 600..800 entry)
-brush wall -664 0 -700 -600 256 -100
-brush wall -664 0 200 -600 256 600
-brush wall -664 0 800 -600 256 900
+// ======================= divider mid <-> B lane ====================
+// single wide opening z -100..800 into the B lane
+brush wall -632 0 -700 -600 160 -100
+brush wall -632 0 800 -600 160 900
 
-// "long" walls inside side lanes
-brush wall 1300 0 -200 1364 256 700
-brush wall -1364 0 -200 -1300 256 700
+// ======================= A SITE building ===========================
+// footprint x 1280..1880, z -880..-320; west entrance + south entrance
+// west wall x1280..1312 with door z -650..-554
+brush wall 1280 0 -880 1312 160 -650
+brush wall 1280 0 -554 1312 160 -320
+brush wall 1280 128 -650 1312 160 -554
+// north wall (window to CT)
+brush wall 1312 0 -880 1880 160 -790
+brush wall 1312 0 -790 1880 64 -700
+brush wall 1312 112 -790 1880 160 -700
+brush wall 1312 0 -700 1880 160 -848
+brush wall 1312 0 -848 1880 160 -880
+// east wall
+brush wall 1848 0 -880 1880 160 -320
+// south wall z -352..-320 with door x 1520..1616
+brush wall 1312 0 -352 1520 160 -320
+brush wall 1616 0 -352 1848 160 -320
+brush wall 1520 128 -352 1616 160 -320
+// roof
+brush roof 1280 160 -880 1880 172 -320
+// interior: platform + crates
+brush metal 1400 0 -820 1520 96 -700
+brush steps 1400 96 -820 1520 112 -776
+brush crate 1700 0 -500 1764 64 -436
+brush crate 1700 64 -500 1764 128 -436
 
-// mid crates
+// stair to A roof (outside, south face): 10 steps rising to 160
+brush steps 1700 0 -320 1880 16 -358
+brush steps 1700 16 -358 1880 32 -396
+brush steps 1700 32 -396 1880 48 -434
+brush steps 1700 48 -434 1880 64 -472
+brush steps 1700 64 -472 1880 80 -510
+brush steps 1700 80 -510 1880 96 -548
+brush steps 1700 96 -548 1880 112 -586
+brush steps 1700 112 -586 1880 128 -624
+brush steps 1700 128 -624 1880 144 -662
+brush steps 1700 144 -662 1880 160 -700
+
+// ======================= B SITE building (mirror of A) =============
+brush wall -1312 0 -880 -1280 160 -650
+brush wall -1312 0 -554 -1280 160 -320
+brush wall -1312 128 -650 -1280 160 -554
+brush wall -1880 0 -880 -1312 160 -790
+brush wall -1880 0 -790 -1312 64 -700
+brush wall -1880 112 -790 -1312 160 -700
+brush wall -1880 0 -700 -1312 160 -848
+brush wall -1880 0 -848 -1312 160 -880
+brush wall -1880 0 -880 -1848 160 -320
+brush wall -1848 0 -352 -1616 160 -320
+brush wall -1616 128 -352 -1520 160 -320
+brush wall -1520 0 -352 -1312 160 -320
+brush roof -1880 160 -880 -1280 172 -320
+// interior
+brush metal -1520 0 -820 -1400 96 -700
+brush steps -1520 96 -820 -1400 112 -776
+brush crate -1764 0 -500 -1700 64 -436
+// stair to B roof
+brush steps -1880 0 -320 -1700 16 -358
+brush steps -1880 16 -358 -1700 32 -396
+brush steps -1880 32 -396 -1700 48 -434
+brush steps -1880 48 -434 -1700 64 -472
+brush steps -1880 64 -472 -1700 80 -510
+brush steps -1880 80 -510 -1700 96 -548
+brush steps -1880 96 -548 -1700 112 -586
+brush steps -1880 112 -586 -1700 128 -624
+brush steps -1880 128 -624 -1700 144 -662
+brush steps -1880 144 -662 -1700 160 -700
+
+// ======================= lanes cover ==============================
+// long-A containers
+brush metal 900 0 300 996 96 396
+brush metal 900 96 300 996 192 396
+brush metal 960 0 -160 1056 96 -64
+// long-B containers
+brush metal -996 0 300 -900 96 396
+brush metal -996 0 -60 -900 96 36
+// low barricades near site entrances
+brush wall 760 0 560 900 40 600
+brush wall -900 0 560 -760 40 600
+// mid lane scatter
 brush crate -32 0 -32 32 64 32
 brush crate -32 64 -32 32 128 32
 brush crate 96 0 -16 160 64 48
+brush crate -160 0 -120 -96 40 -56
+// pallets (deco, low)
+brush crate 400 0 620 470 24 690
+brush crate -470 0 620 -400 24 690
+brush crate 40 0 900 110 24 970
+brush crate -110 0 900 -40 24 970
 
-// side-lane cover
-brush crate 1000 0 500 1064 64 564
-brush crate 1600 0 -100 1664 64 -36
-brush crate -1064 0 444 -1000 64 508
-brush crate -1664 0 -100 -1600 64 -36
+// ======================= CT side cover ============================
+brush metal -430 0 -700 -334 96 -604
+brush metal 334 0 -700 430 96 -604
+brush crate -60 0 -560 4 64 -496
+brush wall -500 0 -900 -400 40 -820
+brush wall 400 0 -900 500 40 -820
 
-// site A cover
-brush crate 1300 0 -950 1364 64 -886
-brush crate 1300 64 -950 1364 128 -886
-brush crate 1500 0 -700 1564 64 -636
+// ======================= T spawn canopy ==========================
+brush crate -200 0 1230 -180 160 1250
+brush crate 180 0 1230 200 160 1250
+brush roof -220 160 1140 220 172 1290
+brush crate -500 0 1230 -480 160 1250
+brush crate 480 0 1230 500 160 1250
+brush roof -540 160 1140 -460 172 1290
+brush roof 460 160 1140 540 172 1290
 
-// site B cover
-brush crate -1364 0 -950 -1300 64 -886
-brush crate -1564 0 -700 -1500 64 -636
+// ======================= CT spawn canopy =========================
+brush crate -200 0 -1250 -180 160 -1230
+brush crate 180 0 -1250 200 160 -1230
+brush roof -220 160 -1290 220 172 -1140
 
-// spawn cover
-brush crate -200 0 -1250 -136 64 -1186
-brush crate -100 0 1200 -36 64 1264
-
-// site A elevated corner (steps, 16u rise each, approach from +z)
-brush steps 1600 0 -1232 2000 16 -1200
-brush steps 1600 0 -1264 2000 32 -1232
-brush steps 1600 0 -1296 2000 48 -1264
-brush steps 1600 0 -1400 2000 48 -1296
-
-// site B elevated corner (mirror)
-brush steps -2000 0 -1232 -1600 16 -1200
-brush steps -2000 0 -1264 -1600 32 -1232
-brush steps -2000 0 -1296 -1600 48 -1264
-brush steps -2000 0 -1400 -1600 48 -1296
-
-// zones (x y z min/max)
-zone siteA 1000 0 -1300 1900 256 -500
-zone siteB -1900 0 -1300 -1000 256 -500
+// ======================= zones =======================
+zone siteA 1000 0 -1300 1900 256 -400
+zone siteB -1900 0 -1300 -1000 256 -400
 zone buyT -600 0 1000 600 256 1368
 zone buyCT -600 0 -1368 600 256 -1000
 
-// spawns: x y z yaw (T faces north: yaw 90; CT faces south: yaw -90)
+// ======================= spawns =======================
+// T faces north (-Z): yaw -90; CT faces south (+Z): yaw +90
+// Order matters: respawn() cycles spawn_idx per team. The first two pairs
+// (x=-300 and x=+300) have mutual line-of-sight across mid, so players see
+// each other from the very first round instead of staring at the Market wall.
 spawn T -300 0 1150 -90
+spawn T 300 0 1150 -90
 spawn T -100 0 1150 -90
 spawn T 100 0 1150 -90
-spawn T 300 0 1150 -90
 spawn T -200 0 1230 -90
 spawn T 0 0 1230 -90
 spawn T 200 0 1230 -90
 spawn CT -300 0 -1150 90
+spawn CT 300 0 -1150 90
 spawn CT -100 0 -1150 90
 spawn CT 100 0 -1150 90
-spawn CT 300 0 -1150 90
 spawn CT -200 0 -1230 90
 spawn CT 0 0 -1230 90
 spawn CT 200 0 -1230 90

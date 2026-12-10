@@ -15,7 +15,7 @@ use rust_strike_net::{
     ServerPacket, ServerRelMsg, Snapshot,
 };
 
-use crate::client::ClientConn;
+use crate::client::{clamp_rtt, is_critical, ClientConn, TickEvents};
 
 pub struct ServerConfig {
     pub port: u16,
@@ -29,9 +29,18 @@ pub struct Server {
     pub clients: Vec<ClientConn>,
     pub history: LagHistory,
     last_roster: Vec<(u8, u8, String)>,
+    /// Bad packets since the last 30 s report (logs are rate-limited).
+    bad_packets: u64,
+    last_bad_log: Option<Instant>,
 }
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Max packets drained from the socket per tick (flood must not stretch ticks).
+const PUMP_BUDGET: usize = 256;
+/// Max encoded snapshot size; older event groups overflow into the backlog.
+const MAX_SNAPSHOT_BYTES: usize = 1200;
+/// Server-measured RTT probe cadence (ticks).
+const PING_EVERY_TICKS: u64 = 64;
 
 impl Server {
     pub fn new(map: Map, cfg: ServerConfig) -> std::io::Result<Server> {
@@ -57,6 +66,8 @@ impl Server {
             clients: Vec::new(),
             history: LagHistory::new(),
             last_roster: Vec::new(),
+            bad_packets: 0,
+            last_bad_log: None,
         })
     }
 
@@ -66,8 +77,14 @@ impl Server {
         self.timeouts();
         self.sim_step();
         self.send_snapshots();
+        self.send_pings();
         self.flush_reliable();
         self.broadcast_roster_if_changed();
+    }
+
+    /// Bad-packet count since the last call (for the 30 s report).
+    pub fn take_bad_packets(&mut self) -> u64 {
+        std::mem::take(&mut self.bad_packets)
     }
 
     fn free_slot(&self) -> Option<u8> {
@@ -80,15 +97,24 @@ impl Server {
     }
 
     fn pump_network(&mut self) {
-        let mut buf = [0u8; 2048];
-        loop {
+        let mut buf = [0u8; 65535];
+        for _ in 0..PUMP_BUDGET {
             let (len, addr) = match self.socket.recv_from(&mut buf) {
                 Ok(v) => v,
                 Err(_) => break,
             };
             match rust_strike_net::decode_client_packet(&buf[..len]) {
                 Ok(packet) => self.handle_packet(packet, addr),
-                Err(e) => println!("[server] bad packet from {addr}: {e}"),
+                Err(e) => {
+                    // Rate-limited log: at most one line per second, the rest
+                    // is counted for the 30 s report.
+                    self.bad_packets += 1;
+                    let now = Instant::now();
+                    if self.last_bad_log.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(1)) {
+                        self.last_bad_log = Some(now);
+                        println!("[server] bad packet from {addr}: {e}");
+                    }
+                }
             }
         }
     }
@@ -100,10 +126,12 @@ impl Server {
                     self.send(&addr, &ServerPacket::Kick { reason: "protocol mismatch".into() });
                     return;
                 }
-                if self.clients.iter().any(|c| c.addr == addr) {
-                    if let Some(c) = self.clients.iter_mut().find(|c| c.addr == addr) {
-                        c.last_seen = Instant::now();
-                    }
+                if let Some(c) = self.clients.iter_mut().find(|c| c.addr == addr) {
+                    c.last_seen = Instant::now();
+                    // Duplicate Connect: the original Welcome may have been
+                    // lost (unreliable) — resend it instead of deadlocking.
+                    let (id, tick, map_name) = (c.id, self.world.tick, self.world.map.name.clone());
+                    self.send(&addr, &ServerPacket::Welcome { player_id: id, tick, tick_rate: 128, map_name });
                     return;
                 }
                 let Some(id) = self.free_slot() else {
@@ -121,30 +149,24 @@ impl Server {
                 self.send_roster_to_all();
                 self.broadcast_notice(&format!("{name} подключился"));
             }
-            ClientPacket::Cmd { seq, cmds, client_time_ms, rtt_ms, acks } => {
+            ClientPacket::Cmd { seq, cmds, client_time_ms, rtt_ms: _, acks } => {
                 let Some(pos) = self.clients.iter().position(|c| c.addr == addr) else { return };
                 let c = &mut self.clients[pos];
                 c.last_seen = Instant::now();
-                if seq != c.cmd_seq {
-                    let fresh = seq.wrapping_sub(c.cmd_seq) <= (1u32 << 31);
-                    if fresh {
-                        c.cmd_seq = seq;
-                    } else {
-                        return; // stale duplicate
-                    }
+                if seq == c.cmd_seq {
+                    return; // exact duplicate packet: already fully processed
                 }
+                let fresh = seq.wrapping_sub(c.cmd_seq) <= (1u32 << 31);
+                if !fresh {
+                    return; // stale
+                }
+                c.cmd_seq = seq;
                 c.echo_ms = client_time_ms;
-                c.rtt_ms = rtt_ms;
+                // Client-reported rtt_ms is display/compat only: rewind uses
+                // the server-measured RTT (Ping/Pong), clamped to 200 ms.
                 c.rel_send.on_acks(&acks);
-                for cmd in cmds {
-                    let newer = cmd.tick > c.cmd_queue.back().map_or(0, |b| b.tick);
-                    if newer {
-                        c.cmd_queue.push_back(cmd);
-                    }
-                }
-                while c.cmd_queue.len() > 32 {
-                    c.cmd_queue.pop_front();
-                }
+                // Redundant cmds are deduped by the consumed-tick watermark.
+                c.queue_cmds(cmds);
             }
             ClientPacket::Reliable { acks, msgs } => {
                 let Some(pos) = self.clients.iter().position(|c| c.addr == addr) else { return };
@@ -167,6 +189,17 @@ impl Server {
                 self.send(&addr, &ServerPacket::Pong { client_time_ms, server_tick: self.world.tick });
                 if let Some(c) = self.clients.iter_mut().find(|c| c.addr == addr) {
                     c.last_seen = Instant::now();
+                }
+            }
+            ClientPacket::Pong { t_ms } => {
+                if let Some(c) = self.clients.iter_mut().find(|c| c.addr == addr) {
+                    c.last_seen = Instant::now();
+                    if let Some((nonce, sent_at)) = c.ping_sent {
+                        if nonce == t_ms {
+                            c.rtt_ms = clamp_rtt(sent_at.elapsed().as_millis() as u64);
+                            c.ping_sent = None;
+                        }
+                    }
                 }
             }
             ClientPacket::Disconnect => {
@@ -215,8 +248,9 @@ impl Server {
             ClientRelMsg::Kill => {
                 let mut events = Vec::new();
                 self.world.kill_player(id, None, WeaponId::Knife, false, &mut events);
+                let tick = self.world.tick;
                 for c in &mut self.clients {
-                    c.push_events(&events);
+                    c.push_events(tick, &events);
                 }
             }
             ClientRelMsg::SetName { name } => {
@@ -258,12 +292,17 @@ impl Server {
         let ids: Vec<u8> = self.clients.iter().map(|c| c.id).collect();
         let mut cmds: Vec<(u8, PlayerCmd)> = Vec::with_capacity(ids.len());
         for id in ids {
+            // Read current view angles BEFORE the mutable clients borrow so a
+            // starved cmd can preserve them instead of resetting to 0.
+            let (yaw, pitch) = (self.world.players[id as usize].yaw, self.world.players[id as usize].pitch);
             if let Some(c) = self.clients.iter_mut().find(|c| c.id == id) {
-                cmds.push((id, c.pop_cmd(tick)));
+                cmds.push((id, c.pop_cmd(tick, yaw, pitch)));
             }
         }
 
-        // Lag compensation: rewind victims to (rtt/2 + interp) before the shooter.
+        // Lag compensation: per-SHOOTER rewind target (server-measured
+        // rtt/2 + interp). The map is keyed by the shooter's id; world.rs
+        // samples EVERY victim's history at the shooter's target tick.
         let mut rewind: HashMap<u8, u64> = HashMap::new();
         for c in &self.clients {
             let interp_ms = 2.0 * 1000.0 / 128.0; // cl_interp_ratio 2 @ 128 Hz
@@ -287,7 +326,27 @@ impl Server {
         }
 
         for c in &mut self.clients {
-            c.push_events(&events);
+            c.push_events(tick, &events);
+        }
+    }
+
+    /// Server-measured RTT: unreliable probe every ~64 ticks; the client
+    /// echoes it immediately and the Pong arrival time sets the rewind RTT.
+    fn send_pings(&mut self) {
+        if self.world.tick % PING_EVERY_TICKS != 0 {
+            return;
+        }
+        let now = Instant::now();
+        for c in &mut self.clients {
+            // Keep a pending probe unless it went unanswered for 2 s.
+            if c.ping_sent.map_or(false, |(_, t)| now.duration_since(t) < Duration::from_secs(2)) {
+                continue;
+            }
+            c.ping_nonce = c.ping_nonce.wrapping_add(1);
+            let nonce = c.ping_nonce;
+            c.ping_sent = Some((nonce, now));
+            let pkt = encode_server_packet(&ServerPacket::Ping { t_ms: nonce });
+            let _ = self.socket.send_to(&pkt, c.addr);
         }
     }
 
@@ -362,9 +421,14 @@ impl Server {
             }
             c.snap_seq = c.snap_seq.wrapping_add(1);
             let (seq, ack_tick, echo, my_id) = (c.snap_seq, c.ack_tick, c.echo_ms, c.id);
-            let events = std::mem::take(&mut c.pending_events);
             let acks = c.rel_recv.acks();
-            let snap = Snapshot {
+            // Events: size-deferred backlog + recent tick groups. The last
+            // 3 ticks are repeated in every snapshot so a single lost
+            // snapshot cannot drop critical events; the client dedups by
+            // (tick, index within tick).
+            let mut groups: Vec<TickEvents> = c.event_backlog.clone();
+            groups.extend(c.event_log.iter().cloned());
+            let mut snap = Snapshot {
                 seq,
                 acks,
                 tick,
@@ -380,11 +444,52 @@ impl Server {
                 players: players.clone(),
                 grenades: grenades.clone(),
                 smokes: smokes.clone(),
-                events,
+                events: Vec::new(),
+                event_ticks: Vec::new(),
             };
-            let pkt = encode_server_packet(&ServerPacket::Snapshot(Box::new(snap)));
+            let mut pkt = encode_snapshot_events(&mut snap, &groups);
+            let mut deferred: Vec<TickEvents> = Vec::new();
+            while pkt.len() > MAX_SNAPSHOT_BYTES && groups.len() > 1 {
+                // Over budget: defer the oldest group that is not entirely
+                // critical to the next tick's backlog. Critical-only groups
+                // are never dropped — send oversize rather than lose them.
+                let Some(pos) = groups.iter().position(|g| g.events.iter().any(|e| !is_critical(e))) else {
+                    break;
+                };
+                deferred.push(groups.remove(pos));
+                pkt = encode_snapshot_events(&mut snap, &groups);
+            }
             let addr = c.addr;
             let _ = self.socket.send_to(&pkt, addr);
+            // Commit event bookkeeping: deferred groups move to the backlog
+            // (removed from the log so they are not flattened twice); sent
+            // groups are marked and pruned once outside the repetition
+            // window (last 3 ticks).
+            let deferred_ticks: Vec<u64> = deferred.iter().map(|g| g.tick).collect();
+            c.event_log.retain(|g| !deferred_ticks.contains(&g.tick));
+            for g in c.event_log.iter_mut() {
+                if groups.iter().any(|s| s.tick == g.tick) {
+                    g.sent = true;
+                }
+            }
+            c.event_log.retain(|g| !(g.sent && g.tick < tick.saturating_sub(2)));
+            c.event_backlog = deferred;
+            // Bound the backlog; only non-critical events may be dropped.
+            let mut total: usize = c.event_backlog.iter().map(|g| g.events.len()).sum();
+            for g in c.event_backlog.iter_mut() {
+                if total <= 256 {
+                    break;
+                }
+                g.events.retain(|e| {
+                    if total > 256 && !is_critical(e) {
+                        total -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            c.event_backlog.retain(|g| !g.events.is_empty());
         }
     }
 
@@ -460,6 +565,20 @@ impl Server {
             c.rel_send.send(ServerRelMsg::Notice { text: text.to_string() }, now);
         }
     }
+}
+
+/// Flatten per-tick event groups into the snapshot (parallel tick vector)
+/// and encode it.
+fn encode_snapshot_events(snap: &mut Snapshot, groups: &[TickEvents]) -> Vec<u8> {
+    snap.events.clear();
+    snap.event_ticks.clear();
+    for g in groups {
+        for e in &g.events {
+            snap.events.push(e.clone());
+            snap.event_ticks.push(g.tick);
+        }
+    }
+    encode_server_packet(&ServerPacket::Snapshot(Box::new(snap.clone())))
 }
 
 fn sanitize_name(name: &str, id: u8) -> String {

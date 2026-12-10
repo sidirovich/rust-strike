@@ -6,13 +6,14 @@ use std::time::Instant;
 
 use rust_strike_core::math::vector_angles;
 use rust_strike_core::player::{btn, CmdEvent};
-use rust_strike_core::round::Phase;
-use rust_strike_core::PlayerCmd;
+use rust_strike_core::round::{BuyItem, Phase};
+use rust_strike_core::{GameEvent, PlayerCmd};
 use rust_strike_net::{
     decode_server_packet, encode_client_packet, ClientPacket, ClientRelMsg, NetPlayer,
-    ReliableAcks, ReliableSender, ServerPacket,
+    ReliableAcks, ReliableSender, ServerPacket, SnapshotFilter,
 };
 
+use rust_strike_server::client::{clamp_rtt, ClientConn};
 use rust_strike_server::server::{Server, ServerConfig};
 
 struct Bot {
@@ -49,7 +50,7 @@ impl Bot {
 
     fn pump(&mut self) -> Vec<ServerPacket> {
         let mut out = Vec::new();
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 65535];
         while let Ok(n) = self.socket.recv(&mut buf) {
             if let Ok(p) = decode_server_packet(&buf[..n]) {
                 match &p {
@@ -59,6 +60,11 @@ impl Bot {
                         self.rel_send.on_acks(&s.acks);
                     }
                     ServerPacket::Reliable { acks, .. } => self.rel_send.on_acks(acks),
+                    ServerPacket::Ping { t_ms } => {
+                        // Echo the server's RTT probe immediately.
+                        let pkt = encode_client_packet(&ClientPacket::Pong { t_ms: *t_ms });
+                        let _ = self.socket.send(&pkt);
+                    }
                     _ => {}
                 }
                 out.push(p);
@@ -148,18 +154,19 @@ fn two_bots_connect_move_and_shoot() {
     let mut last_ct_pos = glam::Vec3::ZERO;
     let mut last_t_alive = false;
     let mut last_ct_alive = false;
-    let mut shots_seen = 0;
     let mut last_t_health = 100;
 
     let mut tick = 0u64;
     while tick < 120_000 {
         tick += 1;
 
-        // bot T: run north while Live (first 300 live ticks).
-        let run = saw_live && live_ticks < 300;
+        // bot T: run EAST along the T spawn so the CT keeps a clear firing
+        // line that passes east of the Market building (from the x=+300 first
+        // respawn pair the west lane is blocked by Market's south wall), then stop.
+        let run = saw_live && live_ticks < 400;
         let cmd_t = if run {
-            // face north (-Z): yaw -90 in the project convention
-            PlayerCmd { tick: bot_t.tick + 1, buttons: btn::FORWARD, yaw: -90.0, pitch: 0.0, events: vec![] }
+            // face east (+X): yaw 0 in the project convention
+            PlayerCmd { tick: bot_t.tick + 1, buttons: btn::FORWARD, yaw: 0.0, pitch: 0.0, events: vec![] }
         } else {
             PlayerCmd::empty(bot_t.tick + 1)
         };
@@ -168,7 +175,7 @@ fn two_bots_connect_move_and_shoot() {
         // bot CT: once Live and target known, aim at T's chest and fire.
         // (Aiming at the feet would graze the floor; lag comp rewinds hitboxes
         // ~18 ticks, so leading a moving target is out of scope here.)
-        let cmd_ct = if saw_live && !t_hurt && live_ticks > 400 && last_t_alive && last_ct_alive {
+        let cmd_ct = if saw_live && !t_hurt && live_ticks > 450 && last_t_alive && last_ct_alive {
             let target = last_t_pos + glam::Vec3::new(0.0, 50.0, 0.0);
             let origin = last_ct_pos + glam::Vec3::new(0.0, 64.0, 0.0);
             let to = target - origin;
@@ -210,7 +217,7 @@ fn two_bots_connect_move_and_shoot() {
                 pos_start = Some(t.pos);
             }
         }
-        if saw_live && live_ticks == 250 {
+        if saw_live && live_ticks == 380 {
             if let Some(t) = player(&pt, bot_t.id) {
                 pos_after = Some(t.pos);
             }
@@ -226,10 +233,7 @@ fn two_bots_connect_move_and_shoot() {
         if let Some(s) = snapshot_of(&pc) {
             for e in &s.events {
                 if let rust_strike_core::GameEvent::ShotFired { pid, weapon, .. } = e {
-                    if *pid == bot_ct.id && shots_seen < 5 {
-                        println!("[dbg] ct fired {:?} at live_tick {live_ticks}", weapon);
-                        shots_seen += 1;
-                    }
+                    let _ = (pid, weapon);
                 }
             }
             if let Some(t) = s.players.iter().find(|p| p.id == bot_t.id) {
@@ -263,4 +267,180 @@ fn two_bots_connect_move_and_shoot() {
     assert!(moved > 100.0, "bot T moved only {moved:.1} units through the netcode");
 
     assert!(t_hurt, "bot CT shots never damaged bot T through the netcode");
+}
+
+// ---------------------------------------------------------------------------
+// Wave 0 regressions
+// ---------------------------------------------------------------------------
+
+/// Server + one bot that joined T and is alive in warmup (buy anywhere,
+/// shots allowed, no match auto-start with a single team).
+fn warmup_bot() -> (Server, Bot) {
+    let mut server =
+        Server::new(rust_strike_core::map::default_map(), ServerConfig { port: 0, friendly_fire: true }).unwrap();
+    let mut bot = Bot::new(server.addr);
+    for _ in 0..5000 {
+        server.tick();
+        bot.pump();
+        if bot.id != 255 {
+            break;
+        }
+    }
+    assert_ne!(bot.id, 255, "bot never welcomed");
+    bot.send_reliable(ClientRelMsg::JoinTeam { team: 0 });
+    for _ in 0..5000 {
+        server.tick();
+        let pk = bot.pump();
+        if let Some(p) = player(&pk, bot.id) {
+            if p.alive {
+                // Let weapon deploy finish before any shot test.
+                for _ in 0..300 {
+                    server.tick();
+                    bot.pump();
+                }
+                return (server, bot);
+            }
+        }
+    }
+    panic!("bot never alive after JoinTeam");
+}
+
+fn cmd_packet(seq: u32, cmds: Vec<PlayerCmd>) -> ClientPacket {
+    ClientPacket::Cmd {
+        seq,
+        cmds,
+        client_time_ms: 0,
+        rtt_ms: 5,
+        acks: ReliableAcks { ack: 0, mask: 0 },
+    }
+}
+
+#[test]
+fn rtt_clamp_bounds() {
+    assert_eq!(clamp_rtt(0), 0);
+    assert_eq!(clamp_rtt(100), 100);
+    assert_eq!(clamp_rtt(200), 200);
+    assert_eq!(clamp_rtt(5000), 200);
+    assert_eq!(clamp_rtt(u64::MAX), 200);
+}
+
+#[test]
+fn cmd_watermark_rejects_replayed_ticks() {
+    let mut c = ClientConn::new("127.0.0.1:1".parse().unwrap(), 0, "x".into());
+    let shoot = PlayerCmd { tick: 10, buttons: 0, yaw: 0.0, pitch: 0.0, events: vec![CmdEvent::Shoot { frac: 0.5 }] };
+    c.queue_cmds(vec![shoot.clone(), PlayerCmd::empty(11)]);
+    assert_eq!(c.cmd_queue.len(), 2);
+    let got = c.pop_cmd(10, 0.0, 0.0);
+    assert_eq!(got.tick, 10);
+    // Retransmitted cmd at a consumed tick must not re-enter the queue.
+    c.queue_cmds(vec![shoot]);
+    assert_eq!(c.cmd_queue.len(), 1, "replayed consumed tick must be rejected");
+    // A duplicate of a still-queued tick is rejected too.
+    c.queue_cmds(vec![PlayerCmd::empty(11)]);
+    assert_eq!(c.cmd_queue.len(), 1);
+    // Fresh ticks still flow.
+    c.queue_cmds(vec![PlayerCmd::empty(12)]);
+    assert_eq!(c.cmd_queue.len(), 2);
+}
+
+#[test]
+fn duplicate_cmd_packet_does_not_reexecute_buy() {
+    let (mut server, mut bot) = warmup_bot();
+    let money0 = server.world.player(bot.id).money;
+    let price = BuyItem::Flash.price();
+    assert!(money0 >= price * 2);
+    // Flash can be bought twice (MAX_FLASHES=2), so a re-executed duplicate
+    // WOULD deduct money again — unlike a full-weapon rebuy which is a no-op.
+
+    bot.tick += 1;
+    bot.seq += 1;
+    let buy = PlayerCmd {
+        tick: bot.tick,
+        buttons: 0,
+        yaw: 0.0,
+        pitch: 0.0,
+        events: vec![CmdEvent::Buy { item: BuyItem::Flash }],
+    };
+    let pkt = cmd_packet(bot.seq, vec![buy.clone()]);
+    bot.send_client(&pkt);
+    bot.send_client(&pkt); // exact duplicate packet (same seq)
+    for _ in 0..20 {
+        server.tick();
+        bot.pump();
+    }
+    assert_eq!(server.world.player(bot.id).money, money0 - price, "duplicate packet re-executed Buy");
+
+    // New seq but the SAME consumed tick: the watermark must reject it.
+    bot.seq += 1;
+    let pkt2 = cmd_packet(bot.seq, vec![buy]);
+    bot.send_client(&pkt2);
+    for _ in 0..20 {
+        server.tick();
+        bot.pump();
+    }
+    assert_eq!(server.world.player(bot.id).money, money0 - price, "watermark let a replayed tick re-buy");
+}
+
+#[test]
+fn lost_cmd_recovered_by_redundancy() {
+    let (mut server, mut bot) = warmup_bot();
+    let mag0 = server.world.player(bot.id).inv.active_inst().map(|w| w.mag).unwrap();
+
+    // Cmd A (a shot) goes into packet seq+1 which is LOST: never sent.
+    bot.tick += 1;
+    bot.seq += 1;
+    let cmd_a = PlayerCmd {
+        tick: bot.tick,
+        buttons: 0,
+        yaw: 0.0,
+        pitch: 0.0,
+        events: vec![CmdEvent::Shoot { frac: 0.5 }],
+    };
+    // The next packet re-attaches A (client redundancy) plus the new cmd B.
+    bot.tick += 1;
+    bot.seq += 1;
+    let cmd_b = PlayerCmd::empty(bot.tick);
+    bot.send_client(&cmd_packet(bot.seq, vec![cmd_a, cmd_b]));
+    for _ in 0..20 {
+        server.tick();
+        bot.pump();
+    }
+    let mag = server.world.player(bot.id).inv.active_inst().map(|w| w.mag).unwrap();
+    assert_eq!(mag, mag0 - 1, "lost shot cmd was not recovered by redundancy");
+    assert!(server.clients[0].ack_tick >= bot.tick, "redundant cmds were not consumed");
+}
+
+#[test]
+fn critical_event_survives_single_snapshot_loss() {
+    let (mut server, mut bot) = warmup_bot();
+    bot.send_reliable(ClientRelMsg::Kill);
+
+    let mut filter = SnapshotFilter::new();
+    let mut delivered_deaths = 0usize;
+    let mut raw_death_snaps = 0usize;
+    let mut dropped_first = false;
+    for _ in 0..1000 {
+        server.tick();
+        for p in bot.pump() {
+            if let ServerPacket::Snapshot(mut s) = p {
+                let has_death = s.events.iter().any(|e| matches!(e, GameEvent::PlayerDied { .. }));
+                if has_death {
+                    raw_death_snaps += 1;
+                    if !dropped_first {
+                        dropped_first = true;
+                        continue; // simulate the lost snapshot
+                    }
+                }
+                if filter.accept(&mut s) {
+                    delivered_deaths += s.events.iter().filter(|e| matches!(e, GameEvent::PlayerDied { .. })).count();
+                }
+            }
+        }
+        if dropped_first && raw_death_snaps >= 3 {
+            break;
+        }
+    }
+    assert!(dropped_first, "never saw the PlayerDied event");
+    assert!(raw_death_snaps >= 2, "server must repeat events across snapshots (saw {raw_death_snaps})");
+    assert_eq!(delivered_deaths, 1, "death must be delivered exactly once despite the lost snapshot");
 }

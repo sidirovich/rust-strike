@@ -215,6 +215,61 @@ pub fn ray_cast_max(
     ray_cast(solids, origin, dir, len).filter(|(t, _, _)| *t <= max)
 }
 
+/// Every brush the ray crosses, nearest first: `(enter_t, exit_t, normal, idx)`.
+/// Used by bullet penetration to walk walls along the shot line.
+pub fn ray_cast_all(
+    solids: &[crate::map::Brush],
+    origin: Vec3,
+    dir: Vec3,
+    len: f32,
+) -> Vec<(f32, f32, Vec3, usize)> {
+    let mut hits = Vec::new();
+    for (i, b) in solids.iter().enumerate() {
+        let mut t_enter = 0.0f32;
+        let mut t_exit = len;
+        let mut axis = -1i32;
+        let mut sign = 1.0f32;
+        let mut ok = true;
+        for a in 0..3 {
+            let d = dir[a];
+            let o = origin[a];
+            if d.abs() < 1e-8 {
+                if o < b.min[a] || o > b.max[a] {
+                    ok = false;
+                    break;
+                }
+            } else {
+                let mut t1 = (b.min[a] - o) / d;
+                let mut t2 = (b.max[a] - o) / d;
+                let mut s = -1.0f32;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                    s = 1.0;
+                }
+                if t1 > t_enter {
+                    t_enter = t1;
+                    axis = a as i32;
+                    sign = s;
+                }
+                if t2 < t_exit {
+                    t_exit = t2;
+                }
+                if t_enter > t_exit {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok && axis >= 0 && t_enter >= 0.0 && t_enter <= len {
+            let mut n = Vec3::ZERO;
+            n[axis as usize] = sign;
+            hits.push((t_enter, t_exit, n, i));
+        }
+    }
+    hits.sort_by(|a, c| a.0.total_cmp(&c.0));
+    hits
+}
+
 /// Whether the segment a→b is blocked by world geometry.
 pub fn segment_blocked(solids: &[crate::map::Brush], a: Vec3, b: Vec3) -> bool {
     let d = b - a;

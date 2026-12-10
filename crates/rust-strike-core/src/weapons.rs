@@ -244,6 +244,34 @@ pub struct WeaponInst {
     pub reserve: u16,
 }
 
+/// Bullet pass-through model for thin cover (crate / sheet metal). A shot
+/// spends `penetration` units on a brush scaled by its thickness and hardness
+/// (`BrushKind::pen_resist`); what remains carries `damage_mult^walls` of the
+/// damage onward. Heavy rounds (rifles, Deagle) punch through where pistols
+/// and the AWP (heavy but low velocity vs plate) struggle.
+#[derive(Debug, Clone, Copy)]
+pub struct Penetration {
+    /// Total budget in "units of material resistance".
+    pub penetration: f32,
+    /// Per-wall damage multiplier applied after surviving the pass.
+    pub damage_mult: f32,
+}
+
+/// Knife and grenades never penetrate.
+pub const NO_PEN: Penetration = Penetration { penetration: 0.0, damage_mult: 0.0 };
+
+pub fn pen(id: WeaponId) -> Penetration {
+    match id {
+        WeaponId::Ak47 => Penetration { penetration: 30.0, damage_mult: 0.72 },
+        WeaponId::M4a1s => Penetration { penetration: 28.0, damage_mult: 0.70 },
+        WeaponId::Deagle => Penetration { penetration: 26.0, damage_mult: 0.75 },
+        WeaponId::Glock => Penetration { penetration: 18.0, damage_mult: 0.62 },
+        WeaponId::UspS => Penetration { penetration: 16.0, damage_mult: 0.60 },
+        WeaponId::Awp => Penetration { penetration: 22.0, damage_mult: 0.80 },
+        _ => NO_PEN,
+    }
+}
+
 impl WeaponInst {
     pub fn new(id: WeaponId) -> WeaponInst {
         let d = def(id);

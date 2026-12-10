@@ -10,14 +10,18 @@ use rust_strike_core::round::{BombState, BuyItem, Phase, WinReason};
 use rust_strike_core::weapons::WeaponId;
 use glam::Vec3;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const PACKET_CONNECT: u8 = 1;
 pub const PACKET_CMD: u8 = 2;
 pub const PACKET_RELIABLE: u8 = 3;
 pub const PACKET_PING: u8 = 4;
 pub const PACKET_DISCONNECT: u8 = 5;
+/// Client -> server echo of the server's RTT probe.
+pub const PACKET_CLIENT_PONG: u8 = 6;
 pub const PACKET_WELCOME: u8 = 16;
 pub const PACKET_SNAPSHOT: u8 = 17;
+/// Server -> client RTT probe (unreliable, ~every 64 ticks).
+pub const PACKET_SERVER_PING: u8 = 18;
 pub const PACKET_PONG: u8 = 19;
 pub const PACKET_KICK: u8 = 20;
 
@@ -33,6 +37,8 @@ pub enum ClientPacket {
     Cmd { seq: u32, cmds: Vec<PlayerCmd>, client_time_ms: u32, rtt_ms: u16, acks: ReliableAcks },
     Reliable { acks: ReliableAcks, msgs: Vec<(u32, ClientRelMsg)> },
     Ping { client_time_ms: u32 },
+    /// Immediate echo of `ServerPacket::Ping` (server-measured RTT).
+    Pong { t_ms: u32 },
     Disconnect,
 }
 
@@ -51,6 +57,8 @@ pub enum ServerPacket {
     Snapshot(Box<Snapshot>),
     Reliable { acks: ReliableAcks, msgs: Vec<(u32, ServerRelMsg)> },
     Pong { client_time_ms: u32, server_tick: u64 },
+    /// RTT probe: the client must echo `t_ms` back in `ClientPacket::Pong`.
+    Ping { t_ms: u32 },
     Kick { reason: String },
 }
 
@@ -80,6 +88,9 @@ pub struct Snapshot {
     pub grenades: Vec<NetGrenade>,
     pub smokes: Vec<NetSmoke>,
     pub events: Vec<GameEvent>,
+    /// Origin tick of each event (parallel to `events`); the server repeats
+    /// recent ticks' events, the client dedups by (tick, index within tick).
+    pub event_ticks: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -569,6 +580,10 @@ pub fn encode_client_packet(p: &ClientPacket) -> Vec<u8> {
             w.u8(PACKET_PING);
             w.u32(*client_time_ms);
         }
+        ClientPacket::Pong { t_ms } => {
+            w.u8(PACKET_CLIENT_PONG);
+            w.u32(*t_ms);
+        }
         ClientPacket::Disconnect => w.u8(PACKET_DISCONNECT),
     }
     w.buf
@@ -617,6 +632,7 @@ pub fn decode_client_packet(buf: &[u8]) -> Result<ClientPacket, String> {
             ClientPacket::Reliable { acks, msgs }
         }
         PACKET_PING => ClientPacket::Ping { client_time_ms: r.u32()? },
+        PACKET_CLIENT_PONG => ClientPacket::Pong { t_ms: r.u32()? },
         PACKET_DISCONNECT => ClientPacket::Disconnect,
         _ => return Err("bad packet".into()),
     })
@@ -734,7 +750,8 @@ pub fn encode_server_packet(p: &ServerPacket) -> Vec<u8> {
                 w.u16(sm.ticks_left.min(65000) as u16);
             }
             w.u8(s.events.len() as u8);
-            for e in &s.events {
+            for (i, e) in s.events.iter().enumerate() {
+                w.u64(s.event_ticks.get(i).copied().unwrap_or(s.tick));
                 event_encode(e, &mut w);
             }
         }
@@ -771,6 +788,10 @@ pub fn encode_server_packet(p: &ServerPacket) -> Vec<u8> {
             w.u8(PACKET_PONG);
             w.u32(*client_time_ms);
             w.u64(*server_tick);
+        }
+        ServerPacket::Ping { t_ms } => {
+            w.u8(PACKET_SERVER_PING);
+            w.u32(*t_ms);
         }
         ServerPacket::Kick { reason } => {
             w.u8(PACKET_KICK);
@@ -885,7 +906,9 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<ServerPacket, String> {
             }
             let n = r.u8()? as usize;
             let mut events = Vec::with_capacity(n.min(64));
+            let mut event_ticks = Vec::with_capacity(n.min(64));
             for _ in 0..n {
+                event_ticks.push(r.u64()?);
                 events.push(event_decode(&mut r)?);
             }
             ServerPacket::Snapshot(Box::new(Snapshot {
@@ -905,6 +928,7 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<ServerPacket, String> {
                 grenades,
                 smokes,
                 events,
+                event_ticks,
             }))
         }
         PACKET_RELIABLE => {
@@ -937,6 +961,7 @@ pub fn decode_server_packet(buf: &[u8]) -> Result<ServerPacket, String> {
             ServerPacket::Reliable { acks, msgs }
         }
         PACKET_PONG => ServerPacket::Pong { client_time_ms: r.u32()?, server_tick: r.u64()? },
+        PACKET_SERVER_PING => ServerPacket::Ping { t_ms: r.u32()? },
         PACKET_KICK => ServerPacket::Kick { reason: r.string()? },
         _ => return Err("bad packet".into()),
     })
@@ -1014,6 +1039,7 @@ mod tests {
                 GameEvent::ShotFired { pid: 3, weapon: WeaponId::M4a1s, origin: Vec3::ONE, dir: Vec3::X },
                 GameEvent::RoundEnd { winner: Some(Team::T), reason: WinReason::BombExploded },
             ],
+            event_ticks: vec![998, 999],
         };
         let pkt = ServerPacket::Snapshot(Box::new(snap));
         let bytes = encode_server_packet(&pkt);
@@ -1025,8 +1051,23 @@ mod tests {
                 assert!((s.players[0].pos.x - 10.125).abs() < 0.13);
                 assert_eq!(s.players[0].weapon_id, WeaponId::M4a1s);
                 assert_eq!(s.events.len(), 2);
+                assert_eq!(s.event_ticks, vec![998, 999]);
                 assert!(matches!(s.bomb, BombState::Planted { .. }));
             }
+            _ => panic!("wrong packet"),
+        }
+    }
+
+    #[test]
+    fn server_ping_client_pong_roundtrip() {
+        let pkt = encode_server_packet(&ServerPacket::Ping { t_ms: 42 });
+        match decode_server_packet(&pkt).unwrap() {
+            ServerPacket::Ping { t_ms } => assert_eq!(t_ms, 42),
+            _ => panic!("wrong packet"),
+        }
+        let pkt = encode_client_packet(&ClientPacket::Pong { t_ms: 42 });
+        match decode_client_packet(&pkt).unwrap() {
+            ClientPacket::Pong { t_ms } => assert_eq!(t_ms, 42),
             _ => panic!("wrong packet"),
         }
     }

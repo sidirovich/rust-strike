@@ -439,12 +439,39 @@ impl GameWorld {
 
     fn buy_apply(&mut self, pid: u8, item: BuyItem, team: Team) -> bool {
         use BuyItem::*;
+        let tick = self.tick;
         let p = &mut self.players[pid as usize];
-        match item {
-            Deagle => buy_replace(&mut p.inv, false, WeaponId::Deagle),
-            Ak47 => team == Team::T && buy_replace(&mut p.inv, true, WeaponId::Ak47),
-            M4a1s => team == Team::CT && buy_replace(&mut p.inv, true, WeaponId::M4a1s),
-            Awp => buy_replace(&mut p.inv, true, WeaponId::Awp),
+        // CS behavior: buying a gun switches to it immediately.
+        let mut switch_to: Option<ActiveSlot> = None;
+        let ok = match item {
+            Deagle => {
+                let ok = buy_replace(&mut p.inv, false, WeaponId::Deagle);
+                if ok {
+                    switch_to = Some(ActiveSlot::Secondary);
+                }
+                ok
+            }
+            Ak47 => {
+                let ok = team == Team::T && buy_replace(&mut p.inv, true, WeaponId::Ak47);
+                if ok {
+                    switch_to = Some(ActiveSlot::Primary);
+                }
+                ok
+            }
+            M4a1s => {
+                let ok = team == Team::CT && buy_replace(&mut p.inv, true, WeaponId::M4a1s);
+                if ok {
+                    switch_to = Some(ActiveSlot::Primary);
+                }
+                ok
+            }
+            Awp => {
+                let ok = buy_replace(&mut p.inv, true, WeaponId::Awp);
+                if ok {
+                    switch_to = Some(ActiveSlot::Primary);
+                }
+                ok
+            }
             Kevlar => {
                 if p.armor >= 100 {
                     return false;
@@ -478,7 +505,13 @@ impl GameWorld {
                 p.inv.grenades.push(WeaponInst::new(id));
                 true
             }
+        };
+        if ok {
+            if let Some(slot) = switch_to {
+                weapons::switch_weapon(p, tick, slot);
+            }
         }
+        ok
     }
 
     // ------------------------------------------------------------------
@@ -553,46 +586,33 @@ impl GameWorld {
         }
     }
 
-    /// Hit-scan resolution: nearest of wall vs lag-compensated player hitboxes.
+    /// Hit-scan resolution with thin-cover penetration: the shot walks every
+    /// brush along its line; penetrable materials (crate / sheet metal) spend
+    /// bullet budget and pass the ray on at reduced damage, everything else
+    /// stops it. Player hitboxes are tested per segment against the
+    /// lag-compensated (rewound) positions.
     fn resolve_shot(
         &mut self,
         shot: crate::weapons::Shot,
         events: &mut Vec<GameEvent>,
         lag: Option<&crate::lagcomp::LagComp>,
     ) {
-        let max_dist = if shot.weapon == WeaponId::Knife { 48.0 } else { 8192.0 };
-        let wall = crate::collision::ray_cast(self.map.solids(), shot.origin, shot.dir, max_dist);
-        let wall_t = wall.map_or(max_dist, |(t, _, _)| t);
-
-        let target_tick = lag.and_then(|l| l.rewind_ticks.get(&shot.shooter).copied());
-        let mut best: Option<(f32, u8, HitGroup)> = None;
-        for p in &self.players {
-            if !p.alive || p.id == shot.shooter {
-                continue;
-            }
-            let hit = match (lag, target_tick) {
-                (Some(l), Some(tick)) => {
-                    if let Some(entry) = l.history.entry_at(p.id, tick) {
-                        let mut temp = p.clone();
-                        temp.origin = entry.origin;
-                        temp.yaw = entry.yaw;
-                        temp.duck_amount = entry.duck_amount;
-                        ray_player(&temp, shot.origin, shot.dir, wall_t.min(max_dist))
-                    } else {
-                        ray_player(p, shot.origin, shot.dir, wall_t.min(max_dist))
+        if shot.weapon == WeaponId::Knife {
+            let max_dist = 48.0;
+            let wall = crate::collision::ray_cast(self.map.solids(), shot.origin, shot.dir, max_dist);
+            let wall_t = wall.map_or(max_dist, |(t, _, _)| t);
+            let mut best: Option<(f32, u8, HitGroup)> = None;
+            for p in &self.players {
+                if !p.alive || p.id == shot.shooter {
+                    continue;
+                }
+                if let Some((t, group)) = self.rewound_ray(p, shot.shooter, shot.origin, shot.dir, wall_t, lag) {
+                    if best.map_or(true, |(bt, _, _)| t < bt) {
+                        best = Some((t, p.id, group));
                     }
                 }
-                _ => ray_player(p, shot.origin, shot.dir, wall_t.min(max_dist)),
-            };
-            if let Some((t, group)) = hit {
-                if best.map_or(true, |(bt, _, _)| t < bt) {
-                    best = Some((t, p.id, group));
-                }
             }
-        }
-
-        if let Some((t, vid, group)) = best {
-            if shot.weapon == WeaponId::Knife {
+            if let Some((_, vid, group)) = best {
                 let dmg = if shot.heavy { 65.0 } else { 40.0 };
                 // backstab: victim facing the same direction as the knife
                 let victim = &self.players[vid as usize];
@@ -600,22 +620,108 @@ impl GameWorld {
                 let back = vf.dot(shot.dir) > 0.5;
                 let dmg = if back { dmg * 3.0 } else { dmg };
                 self.apply_damage(vid, Some(shot.shooter), dmg, group, shot.weapon, events);
-            } else {
-                let d = weapons::def(shot.weapon);
-                let dist = t;
-                let falloff = d.range_mod.powf(dist / 500.0);
-                let dmg = d.damage * falloff;
+            }
+            return;
+        }
+
+        let max_dist = 8192.0;
+        let pen = weapons::pen(shot.weapon);
+        let d = weapons::def(shot.weapon);
+        let hits = crate::collision::ray_cast_all(self.map.solids(), shot.origin, shot.dir, max_dist);
+
+        let mut budget = pen.penetration;
+        let mut mult = 1.0f32;
+        let mut start = 0.0f32;
+        let mut idx = 0usize;
+        loop {
+            // End of this free-flight segment: either the next brush that
+            // stops the bullet, or max range.
+            let (seg_end, stopper) = match hits.get(idx) {
+                Some(&(t_enter, t_exit, normal, bi)) => {
+                    let b = &self.map.solids()[bi];
+                    let dominant = {
+                        let mut ax = 0usize;
+                        let mut av = 0.0f32;
+                        for a in 0..3 {
+                            if shot.dir[a].abs() > av {
+                                av = shot.dir[a].abs();
+                                ax = a;
+                            }
+                        }
+                        ax
+                    };
+                    let cost = b.kind.pen_resist() * b.thickness_along(dominant) / 16.0;
+                    if t_enter >= start && cost <= budget {
+                        // Penetrable: consume budget, shrink damage, keep flying.
+                        budget -= cost;
+                        mult *= pen.damage_mult;
+                        start = t_exit.max(start);
+                        idx += 1;
+                        continue;
+                    }
+                    (t_enter, Some(normal))
+                }
+                None => (max_dist, None),
+            };
+            if seg_end <= start {
+                break;
+            }
+            // Nearest player hitbox inside [start, seg_end).
+            let mut best: Option<(f32, u8, HitGroup)> = None;
+            for p in &self.players {
+                if !p.alive || p.id == shot.shooter {
+                    continue;
+                }
+                if let Some((t, group)) = self.rewound_ray(p, shot.shooter, shot.origin, shot.dir, seg_end, lag) {
+                    if t >= start && best.map_or(true, |(bt, _, _)| t < bt) {
+                        best = Some((t, p.id, group));
+                    }
+                }
+            }
+            if let Some((t, vid, group)) = best {
+                let dmg = d.damage * d.range_mod.powf(t / 500.0) * mult;
                 self.apply_damage(vid, Some(shot.shooter), dmg, group, shot.weapon, events);
                 let pos = shot.origin + shot.dir * t;
                 events.push(GameEvent::BulletImpact { pos, normal: -shot.dir });
+                break;
             }
-        } else if let Some((t, normal, _)) = wall {
-            if t <= wall_t {
-                let pos = shot.origin + shot.dir * t;
-                if shot.weapon != WeaponId::Knife {
-                    events.push(GameEvent::BulletImpact { pos, normal });
+            // No target in this segment — impact on the stopping wall, or the
+            // shot simply flies out of range.
+            if let Some(normal) = stopper {
+                let pos = shot.origin + shot.dir * seg_end;
+                events.push(GameEvent::BulletImpact { pos, normal });
+                break;
+            }
+            break;
+        }
+    }
+
+    /// Ray vs one player's hitboxes, using the rewind entry when available.
+    /// The rewind target is keyed by the SHOOTER's id (per-shooter RTT); the
+    /// victim's history is sampled at that tick for every victim alike.
+    fn rewound_ray(
+        &self,
+        p: &crate::player::PlayerState,
+        shooter: u8,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        lag: Option<&crate::lagcomp::LagComp>,
+    ) -> Option<(f32, HitGroup)> {
+        let target_tick = lag.and_then(|l| l.rewind_ticks.get(&shooter).copied());
+        match (lag, target_tick) {
+            (Some(l), Some(tick)) => {
+                if let Some(entry) = l.history.entry_at(p.id, tick) {
+                    let mut temp = p.clone();
+                    temp.origin = entry.origin;
+                    temp.yaw = entry.yaw;
+                    temp.duck_amount = entry.duck_amount;
+                    ray_player(&temp, origin, dir, max_t)
+                } else {
+                    ray_player(p, origin, dir, max_t)
                 }
             }
+            _ => ray_player(p, origin, dir, max_t),
         }
     }
 
@@ -1027,7 +1133,7 @@ mod tests {
         assert_eq!(w.players[0].inv.active_inst().unwrap().mag, 3);
         // hold R for the reload duration + a bit
         let total = secs_ticks(crate::weapons::def(pistol).reload_secs) + 64;
-        for i in 0..total {
+        for _ in 0..total {
             let mut cmd = PlayerCmd::empty(w.tick + 1);
             cmd.buttons = btn::RELOAD;
             w.step_lag(&[(0, cmd)], None);
@@ -1041,6 +1147,8 @@ mod tests {
     fn buy_desagle_in_warmup() {
         let mut w = world_with_one_t();
         assert_eq!(w.players[0].money, START_MONEY);
+        // holding the knife: buying a gun must switch to it
+        w.players[0].inv.active = crate::player::ActiveSlot::Knife;
         let cmd = PlayerCmd {
             tick: w.tick + 1,
             buttons: 0,
@@ -1051,5 +1159,159 @@ mod tests {
         w.step_lag(&[(0, cmd)], None);
         assert!(matches!(w.players[0].inv.secondary.as_ref().map(|s| s.id), Some(WeaponId::Deagle)));
         assert_eq!(w.players[0].money, START_MONEY - PRICE_DEAGLE);
+        // buying a gun switches to it (CS behavior)
+        assert_eq!(w.players[0].inv.active, crate::player::ActiveSlot::Secondary);
+    }
+
+    // ---------------------------------------------------------------- pen tests
+
+    /// Flat test arena with a single brush at x∈[48,64] (32u thick) standing
+    /// on the floor; victim behind it at x=96.
+    fn pen_arena(kind: crate::map::BrushKind) -> GameWorld {
+        use crate::map::{Brush, Map, Spawn};
+        let mut m = Map::new("pentest");
+        m.brushes.push(Brush {
+            min: Vec3::new(-500.0, -64.0, -500.0),
+            max: Vec3::new(500.0, 0.0, 500.0),
+            kind: crate::map::BrushKind::Floor,
+        });
+        m.brushes.push(Brush {
+            min: Vec3::new(48.0, 0.0, 80.0),
+            max: Vec3::new(64.0, 160.0, 112.0),
+            kind,
+        });
+        m.spawns.push(Spawn { team: Team::T, pos: Vec3::ZERO, yaw: 0.0 });
+        m.spawns.push(Spawn { team: Team::CT, pos: Vec3::ZERO, yaw: 0.0 });
+        let mut w = GameWorld::new(m, GameConfig { friendly_fire: true });
+        for pid in 0..2u8 {
+            w.join(pid, "p");
+            w.set_team(pid, Some(if pid == 0 { Team::T } else { Team::CT }));
+        }
+        {
+            let sh = &mut w.players[0];
+            sh.origin = Vec3::new(0.0, 0.0, 96.0);
+            sh.on_ground = true;
+            sh.alive = true;
+            sh.health = 100;
+            sh.yaw = 0.0;
+            sh.pitch = -7.125; // eye (64u) straight into chest centre (55u) at 96u
+            sh.inv.primary = Some(crate::weapons::WeaponInst::new(WeaponId::Ak47));
+            sh.inv.active = crate::player::ActiveSlot::Primary;
+            let vt = &mut w.players[1];
+            vt.origin = Vec3::new(96.0, 0.0, 96.0);
+            vt.on_ground = true;
+            vt.alive = true;
+            vt.health = 100;
+            vt.yaw = 180.0;
+        }
+        w
+    }
+
+    /// Place shooter/victim and arm the AK. Must run immediately before the
+    /// shot: warmup auto-respawn resets players on the first step.
+    fn place_pen_shooter(w: &mut GameWorld) {
+        {
+            let sh = &mut w.players[0];
+            sh.origin = Vec3::new(0.0, 0.0, 96.0);
+            sh.on_ground = true;
+            sh.alive = true;
+            sh.health = 100;
+            sh.yaw = 0.0;
+            sh.pitch = -7.125; // eye (64u) straight into chest centre (55u) at 96u
+            sh.inv.primary = Some(crate::weapons::WeaponInst::new(WeaponId::Ak47));
+            sh.inv.active = crate::player::ActiveSlot::Primary;
+        }
+        let vt = &mut w.players[1];
+        vt.origin = Vec3::new(96.0, 0.0, 96.0);
+        vt.on_ground = true;
+        vt.alive = true;
+        vt.health = 100;
+        vt.yaw = 180.0;
+    }
+
+    /// Advance through warmup + freeze time until the round is Live (shots are
+    /// blocked in Freeze) and players are respawned — then manual placement by
+    /// `place_pen_shooter` is stable.
+    fn burn_to_live(w: &mut GameWorld) {
+        for _ in 0..secs_ticks(FREEZE_TIME_SECS) + 2 {
+            w.step_lag(&[(0, PlayerCmd::empty(w.tick + 1)), (1, PlayerCmd::empty(w.tick + 1))], None);
+            if w.round.phase == crate::round::Phase::Live {
+                break;
+            }
+        }
+        assert_eq!(w.round.phase, crate::round::Phase::Live, "must reach live phase");
+    }
+
+    fn one_shot(w: &mut GameWorld) -> Vec<GameEvent> {
+        let mut cmd = PlayerCmd::empty(w.tick + 1);
+        cmd.yaw = 0.0;
+        cmd.pitch = -7.125;
+        cmd.buttons = btn::ATTACK; // AK is auto — held fire path (event Shoot also works)
+        cmd.events = vec![CmdEvent::Shoot { frac: 0.0 }];
+        w.step_lag(&[(0, cmd)], None)
+    }
+
+    #[test]
+    fn rifle_penetrates_crate() {
+        let mut w = pen_arena(crate::map::BrushKind::Crate);
+        burn_to_live(&mut w);
+        place_pen_shooter(&mut w);
+        let ev = one_shot(&mut w);
+        let hurt = ev.iter().find_map(|e| match e {
+            GameEvent::PlayerHurt { pid, dmg, .. } if *pid == 1 => Some(*dmg),
+            _ => None,
+        });
+        let dmg = hurt.expect("AK must damage through a wooden crate");
+        assert!(dmg > 15.0 && dmg < 30.0, "penetrated AK dmg must be reduced: {dmg}");
+        assert_eq!(w.players[1].health, 100 - dmg.round() as i32);
+    }
+
+    #[test]
+    fn wall_stops_rifle() {
+        let mut w = pen_arena(crate::map::BrushKind::Wall);
+        burn_to_live(&mut w);
+        place_pen_shooter(&mut w);
+        let ev = one_shot(&mut w);
+        assert!(!ev.iter().any(|e| matches!(e, GameEvent::PlayerHurt { pid: 1, .. })),
+            "concrete wall must block bullets");
+        assert_eq!(w.players[1].health, 100);
+    }
+
+    #[test]
+    fn knife_never_penetrates() {
+        let mut w = pen_arena(crate::map::BrushKind::Crate);
+        burn_to_live(&mut w);
+        place_pen_shooter(&mut w);
+        w.players[0].inv.active = crate::player::ActiveSlot::Knife;
+        let ev = one_shot(&mut w);
+        assert!(!ev.iter().any(|e| matches!(e, GameEvent::PlayerHurt { pid: 1, .. })));
+    }
+
+    #[test]
+    fn penetration_walks_multiple_brushes() {
+        use crate::collision::ray_cast_all;
+        use crate::map::{Brush, BrushKind};
+        let solids = vec![
+            Brush { min: Vec3::new(48.0, 0.0, 80.0), max: Vec3::new(64.0, 160.0, 112.0), kind: BrushKind::Crate },
+            Brush { min: Vec3::new(200.0, 0.0, 80.0), max: Vec3::new(216.0, 160.0, 112.0), kind: BrushKind::Metal },
+        ];
+        let hits = ray_cast_all(&solids, Vec3::new(0.0, 64.0, 96.0), Vec3::X, 8192.0);
+        assert_eq!(hits.len(), 2);
+        assert!((hits[0].0 - 48.0).abs() < 0.01 && (hits[1].0 - 200.0).abs() < 0.01);
+        // AK budget: crate cost 14*16/16=14, metal cost 20*16/16=20 → total 34 > 30.
+        let ak = weapons::pen(WeaponId::Ak47);
+        let mut budget = ak.penetration;
+        let mut passed = 0;
+        for (_, _, _, bi) in &hits {
+            let b = &solids[*bi];
+            let cost = b.kind.pen_resist() * b.thickness_along(0) / 16.0;
+            if cost <= budget {
+                budget -= cost;
+                passed += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(passed, 1, "AK should pass the crate and stop at sheet metal");
     }
 }

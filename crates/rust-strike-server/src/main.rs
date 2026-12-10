@@ -120,7 +120,8 @@ fn main() {
         if last_report.elapsed() >= Duration::from_secs(30) {
             last_report = Instant::now();
             let tps = ticks as f32 / 30.0;
-            println!("[server] {:.0} tps, {} players", tps, server.clients.len());
+            let bad = server.take_bad_packets();
+            println!("[server] {:.0} tps, {} players, {} bad packets", tps, server.clients.len(), bad);
             ticks = 0;
             let _ = std::io::stdout().flush();
         }

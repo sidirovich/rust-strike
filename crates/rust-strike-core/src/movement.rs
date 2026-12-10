@@ -242,12 +242,17 @@ fn try_move_on(solids: &[crate::map::Brush], pos: &mut Vec3, mins: Vec3, maxs: V
 }
 
 /// Snap down to the floor if close below (keeps players glued on stairs).
+/// Must also CLEAR the ground flag when the probe misses: otherwise walking
+/// off a ledge latches `on_ground = true` forever and the player floats at
+/// the old height (gravity only runs in the air branch).
 fn stay_on_ground(map: &Map, p: &mut PlayerState) {
     let (mins, maxs, _) = hull_mins_height(p);
     let (t, _) = sweep_box(map.solids(), p.origin, mins, maxs, Vec3::Y * -2.0);
     if t.hit {
         p.origin = t.end;
         p.on_ground = true;
+    } else {
+        p.on_ground = false;
     }
 }
 
@@ -452,11 +457,36 @@ mod tests {
         .unwrap();
         let mut p = grounded_player();
         let mut ev = vec![];
-        for t in 0..300u64 {
+        // 200 ticks lands the runner on the top plateau (x~350); running
+        // longer would walk off its far edge at x=500 and fall (by design).
+        for t in 0..200u64 {
             simulate(&map, &mut p, &tick_cmd(t, btn::FORWARD, 0.0), dt(), &mut ev);
         }
         assert!(p.on_ground);
         assert!((p.origin.y - 32.0).abs() < 0.5, "should be on top step, y={}", p.origin.y);
+    }
+
+    #[test]
+    fn walking_off_ledge_falls() {
+        // Regression: stepping off a crate must clear on_ground and fall to
+        // the floor instead of walking on air at the crate height.
+        let map = Map::parse(
+            "map t\nbrush floor -500 -64 -500 500 0 500\nbrush crate 100 0 -100 164 40 100\n",
+        )
+        .unwrap();
+        let mut p = grounded_player();
+        p.origin = Vec3::new(150.0, 40.0, 0.0);
+        let mut ev = vec![];
+        let mut fell = false;
+        for t in 0..160u64 {
+            simulate(&map, &mut p, &tick_cmd(t, btn::FORWARD, 0.0), dt(), &mut ev);
+            // hull half-width 16: support ends once origin.x > 164+16
+            if p.origin.x > 181.0 && !p.on_ground && p.origin.y < 39.0 {
+                fell = true;
+            }
+        }
+        assert!(fell, "must leave the ground and fall after walking off the crate");
+        assert!(p.on_ground && p.origin.y.abs() < 0.5, "must land on the floor, y={}", p.origin.y);
     }
 
     #[test]

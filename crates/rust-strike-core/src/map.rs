@@ -33,6 +33,7 @@ pub enum BrushKind {
     Crate,
     Metal,
     Steps,
+    Roof,
 }
 
 impl BrushKind {
@@ -43,8 +44,20 @@ impl BrushKind {
             "crate" => BrushKind::Crate,
             "metal" => BrushKind::Metal,
             "steps" => BrushKind::Steps,
+            "roof" => BrushKind::Roof,
             _ => return None,
         })
+    }
+
+    /// Bullet penetration budget of the material (see `weapons::Penetration`).
+    /// Thin cover — wooden crates and sheet metal — can be shot through;
+    /// concrete walls, earth floors and roofs stop everything.
+    pub fn pen_resist(self) -> f32 {
+        match self {
+            BrushKind::Crate => 14.0,
+            BrushKind::Metal => 20.0,
+            _ => f32::INFINITY,
+        }
     }
 }
 
@@ -53,6 +66,14 @@ pub struct Brush {
     pub min: Vec3,
     pub max: Vec3,
     pub kind: BrushKind,
+}
+
+impl Brush {
+    /// Length of the chord a ray travelling along unit axis `a` cuts through
+    /// this brush (the penetration path length inside the material).
+    pub fn thickness_along(&self, a: usize) -> f32 {
+        (self.max[a] - self.min[a]).abs()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

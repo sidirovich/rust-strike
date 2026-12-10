@@ -119,7 +119,6 @@ impl<M> ReliableReceiver<M> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn t0() -> Instant {
         Instant::now()
@@ -144,6 +143,35 @@ mod tests {
         send.on_acks(&recv.acks());
         assert_eq!(send.pending(), 0);
         assert!(send.due(t + RESEND_AFTER * 2).is_empty());
+    }
+
+    #[test]
+    fn reconnect_receiver_reset_still_delivers() {
+        // Regression (M2): after a reconnect the receiver starts from
+        // contig=0 while the sender keeps its sequence numbers; messages
+        // inside the window must still be delivered and acked.
+        let t = t0();
+        let mut send: ReliableSender<u32> = ReliableSender::new();
+        let mut recv: ReliableReceiver<u32> = ReliableReceiver::new();
+        for i in 1..=3 {
+            let seq = send.send(i, t);
+            recv.receive(seq, i);
+        }
+        assert_eq!(recv.drain_delivered(), vec![1, 2, 3]);
+        send.on_acks(&recv.acks());
+        assert_eq!(send.pending(), 0);
+
+        // Reconnect: fresh receiver, sender continues at seq 4.
+        let mut recv: ReliableReceiver<u32> = ReliableReceiver::new();
+        let s4 = send.send(4, t);
+        let s5 = send.send(5, t);
+        recv.receive(s5, 5); // out of order
+        recv.receive(s4, 4);
+        let mut got = recv.drain_delivered();
+        got.sort();
+        assert_eq!(got, vec![4, 5]);
+        send.on_acks(&recv.acks());
+        assert_eq!(send.pending(), 0);
     }
 
     #[test]
