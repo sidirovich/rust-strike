@@ -105,6 +105,11 @@ impl Prediction {
     pub fn reconcile(&mut self, snap: &Snapshot, map: &Map) {
         let Some(me) = snap.players.iter().find(|p| p.id == snap.my_id) else { return };
         let was_alive = self.state.alive;
+        // View angles are mouse-owned and applied per render frame. Replaying
+        // pending cmds would rewind them to cmd-time values (movement::simulate
+        // assigns yaw/pitch from the cmd), discarding fresh mouse deltas every
+        // snapshot -> saw-tooth vibration while turning. Preserve them.
+        let view = (self.state.yaw, self.state.pitch);
 
         // Drop pending commands the server already consumed.
         while let Some((tick, _)) = self.pending.front() {
@@ -154,6 +159,12 @@ impl Prediction {
         for cmd in &replay {
             rust_strike_core::movement::simulate(map, st, cmd, dt, &mut Vec::new());
         }
+        // Restore the mouse-owned view after replay (respawn adopts spawn angles
+        // above and must keep them).
+        if !(me.alive && !was_alive) {
+            st.yaw = view.0;
+            st.pitch = view.1;
+        }
     }
 }
 
@@ -179,5 +190,94 @@ fn apply_authoritative_weapon(st: &mut PlayerState, id: rust_strike_core::Weapon
                 st.inv.active = ActiveSlot::Grenade(0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_strike_core::map::Team;
+    use rust_strike_core::player::PlayerCmd;
+    use rust_strike_core::round::{BombState, Phase};
+    use rust_strike_core::weapons::WeaponId;
+    use rust_strike_net::proto::{NetPlayer, ReliableAcks};
+
+    fn snap_with_me(me_yaw: f32, me_alive: bool) -> Snapshot {
+        Snapshot {
+            seq: 1,
+            acks: ReliableAcks { ack: 0, mask: 0 },
+            tick: 100,
+            ack_tick: 90,
+            client_echo_ms: 0,
+            my_id: 0,
+            phase: Phase::Live,
+            round_num: 1,
+            score_t: 0,
+            score_ct: 0,
+            phase_ticks_left: 0,
+            bomb: BombState::Carried,
+            players: vec![NetPlayer {
+                id: 0,
+                team: Some(Team::T),
+                pos: glam::Vec3::new(300.0, 0.0, 1150.0),
+                vel: glam::Vec3::ZERO,
+                yaw: me_yaw,
+                pitch: 0.0,
+                alive: me_alive,
+                ducking: false,
+                on_ground: true,
+                helmet: false,
+                kit: false,
+                has_bomb: false,
+                health: 100,
+                armor: 0,
+                money: 800,
+                active_slot: 2,
+                weapon_id: WeaponId::Glock,
+                mag: 20,
+                reserve: 120,
+                kills: 0,
+                deaths: 0,
+                blind_ticks: 0,
+                plant_progress: 0.0,
+                defuse_progress: 0.0,
+                zoom: 0,
+            }],
+            grenades: vec![],
+            smokes: vec![],
+            events: vec![],
+            event_ticks: vec![],
+        }
+    }
+
+    /// Regression: replaying pending cmds must NOT rewind the mouse-owned view
+    /// angles to cmd-time values (saw-tooth vibration while turning).
+    #[test]
+    fn reconcile_preserves_mouse_view() {
+        let mut pred = Prediction::new(0);
+        pred.state.alive = true;
+        pred.state.team = Some(Team::T);
+        pred.state.yaw = 123.0;
+        pred.state.pitch = 10.0;
+        pred.pending.push_back((
+            95,
+            PlayerCmd { tick: 95, buttons: 0, yaw: 0.0, pitch: 0.0, events: vec![] },
+        ));
+        let map = rust_strike_core::map::default_map();
+        pred.reconcile(&snap_with_me(0.0, true), &map);
+        assert!((pred.state.yaw - 123.0).abs() < 1e-3, "yaw rewound: {}", pred.state.yaw);
+        assert!((pred.state.pitch - 10.0).abs() < 1e-3, "pitch rewound: {}", pred.state.pitch);
+    }
+
+    /// Respawn still adopts the spawn view angles.
+    #[test]
+    fn respawn_adopts_spawn_angles() {
+        let mut pred = Prediction::new(0);
+        pred.state.alive = false;
+        pred.state.team = Some(Team::T);
+        pred.state.yaw = 123.0;
+        let map = rust_strike_core::map::default_map();
+        pred.reconcile(&snap_with_me(45.0, true), &map);
+        assert!((pred.state.yaw - 45.0).abs() < 1e-3, "spawn yaw not adopted: {}", pred.state.yaw);
     }
 }
