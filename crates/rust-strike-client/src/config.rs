@@ -30,6 +30,11 @@ const DEFAULT_BINDS: &[(&str, &str)] = &[
     ("3", "slot3"),
     ("4", "slot4"),
     ("5", "slot5"),
+    ("6", "slot6"),
+    ("7", "slot7"),
+    ("8", "slot8"),
+    ("9", "slot9"),
+    ("0", "slot0"),
     ("y", "say"),
     ("u", "say_team"),
     ("m", "teammenu"),
@@ -59,6 +64,8 @@ const CVARS: &[(&str, &str, &str)] = &[
     ("cl_righthand", "1", "right-handed viewmodel"),
     ("cl_showfps", "1", "show fps counter (top right)"),
     ("cl_showpos", "0", "show position/velocity"),
+    ("cl_blood", "1", "blood puffs on hit"),
+    ("cl_shake", "1", "explosion screen shake"),
     // Crosshair (CS2 family)
     ("cl_crosshairsize", "3.0", "crosshair arm length"),
     ("cl_crosshairgap", "0.0", "gap between arms"),
@@ -75,7 +82,7 @@ const CVARS: &[(&str, &str, &str)] = &[
     // Custom (not CS2)
     ("name", "player", "player name"),
     ("connect_target", "127.0.0.1:27015", "address used by the Connect button"),
-    ("volume", "1.0", "master volume (reserved)"),
+    ("volume", "1.0", "master volume"),
 ];
 
 #[derive(Resource, Default, Clone)]

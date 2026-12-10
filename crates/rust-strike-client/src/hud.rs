@@ -2,6 +2,8 @@
 //! CS-style crosshair (cl_crosshair_*), scope, buy menu, scoreboard,
 //! console, main/team/pause menus, blind & damage overlays.
 
+use std::collections::HashSet;
+
 use bevy::ecs::hierarchy::ChildSpawnerCommands;
 
 /// Convenience: Visibility setter (Bevy 0.17 removed set_visibility).
@@ -37,6 +39,8 @@ use crate::sim::Prediction;
 #[derive(Component)] pub struct ConsoleInputText;
 #[derive(Component)] pub struct FpsText;
 #[derive(Component)] pub struct ProgressBar;
+#[derive(Component)] pub struct ProgressRoot;
+#[derive(Component)] pub struct ProgressLabel;
 #[derive(Component)] pub struct BlindNode;
 #[derive(Component)] pub struct FlashNode;
 #[derive(Component)] pub struct BuyMoneyText;
@@ -50,6 +54,9 @@ use crate::sim::Prediction;
 #[derive(Component)] pub struct TeamRoot;
 #[derive(Component)] pub struct PauseRoot;
 #[derive(Component)] pub struct ScopeRoot;
+#[derive(Component)] pub struct SettingsRoot;
+#[derive(Component)] pub struct SettingsValueText(pub &'static str);
+#[derive(Component)] pub struct SettingsCrossPart;
 
 #[derive(Component)]
 pub struct MenuButton(pub MenuAction);
@@ -65,6 +72,15 @@ pub enum MenuAction {
     Resume,
     Disconnect,
     Restart,
+    SettingsOpen,
+    SettingsClose,
+    SettingsSave,
+    /// Change a numeric cvar by delta.
+    Adjust(&'static str, f32),
+    /// Toggle a 0/1 cvar.
+    Toggle(&'static str),
+    /// Cycle cl_crosshaircolor 0..=5.
+    CycleCrosshairColor(f32),
 }
 
 #[derive(Resource)]
@@ -224,9 +240,10 @@ pub fn setup_ui(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
             AmmoText,
             Node { position_type: PositionType::Absolute, right: Val::Px(16.0), bottom: Val::Px(16.0), ..default() },
         )).insert(make_text_str(&font, 28.0, white, ""));
+        // Below the killfeed (top 10 + first line) so it never overlaps it.
         p.spawn((
             FpsText,
-            Node { position_type: PositionType::Absolute, right: Val::Px(12.0), top: Val::Px(8.0), ..default() },
+            Node { position_type: PositionType::Absolute, right: Val::Px(12.0), top: Val::Px(38.0), ..default() },
         )).insert(make_text_str(&font, 18.0, Color::srgba(0.75, 1.0, 0.75, 0.95), ""));
         p.spawn((
             Node { position_type: PositionType::Absolute, left: Val::Percent(30.0), bottom: Val::Px(6.0), ..default() },
@@ -237,6 +254,7 @@ pub fn setup_ui(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
 
         // --- progress bar ---
         p.spawn((
+            ProgressRoot,
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Percent(35.0),
@@ -261,6 +279,17 @@ pub fn setup_ui(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
                 },
                 BackgroundColor(Color::srgb(0.3, 0.7, 0.95)),
             ));
+            // Label above the bar (plant/defuse), shown together with the root.
+            p.spawn((
+                ProgressLabel,
+                Node {
+                    position_type: PositionType::Absolute,
+                    bottom: Val::Px(14.0),
+                    width: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    ..default()
+                },
+            )).insert(make_text_str(&font, 14.0, white, ""));
         });
 
         // --- crosshair: 4 outlines + 4 arms + dot ---
@@ -396,6 +425,7 @@ pub fn setup_ui(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
             p.spawn(make_text_str(&font, 44.0, Color::srgb(0.95, 0.8, 0.3), "rust-strike"));
             p.spawn(make_text_str(&font, 15.0, Color::srgba(0.9, 0.9, 0.9, 0.7), "онлайн-шутер в механиках CS2 · 128 тик · MR12"));
             menu_button(p, &font, "Подключиться", MenuAction::Connect);
+            menu_button(p, &font, "Настройки (мышь, прицел)", MenuAction::SettingsOpen);
             menu_button(p, &font, "Импорт настроек CS2 (sensitivity, crosshair, бинды)", MenuAction::ImportCs2);
             menu_button(p, &font, "Выход", MenuAction::Quit);
         });
@@ -428,6 +458,7 @@ pub fn setup_ui(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
         }, BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.6)), Visibility::Hidden))
         .with_children(|p| {
             menu_button(p, &font, "Продолжить", MenuAction::Resume);
+            menu_button(p, &font, "Настройки", MenuAction::SettingsOpen);
             menu_button(p, &font, "Перезапустить матч", MenuAction::Restart);
             menu_button(p, &font, "Отключиться", MenuAction::Disconnect);
             menu_button(p, &font, "Выход", MenuAction::Quit);
@@ -437,6 +468,380 @@ pub fn setup_ui(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
     commands.insert_resource(Ui { font, radar_dots, crosshair });
     commands.insert_resource(ConsoleLog::default());
     commands.insert_resource(FxTimers::default());
+}
+
+// ---------------------------------------------------------------------------
+// Settings screen (mouse + crosshair with live preview)
+// ---------------------------------------------------------------------------
+
+fn stepper(
+    p: &mut ChildSpawnerCommands,
+    font: &Option<Handle<Font>>,
+    label: &str,
+    cvar: &'static str,
+    step: f32,
+) {
+    p.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            height: Val::Px(30.0),
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(8.0),
+            ..default()
+        },
+    ))
+    .with_children(|row| {
+        row.spawn((
+            Node { width: Val::Px(190.0), ..default() },
+            Text::new(label),
+            TextFont { font: font.clone().unwrap_or_default(), font_size: 16.0, ..default() },
+            TextColor(Color::srgb(0.9, 0.9, 0.9)),
+        ));
+        row.spawn((
+            Button,
+            MenuButton(MenuAction::Adjust(cvar, -step)),
+            Node { width: Val::Px(28.0), height: Val::Px(26.0), ..default() },
+            BackgroundColor(Color::srgb(0.2, 0.26, 0.34)),
+            Interaction::None,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Node::default(),
+                Text::new("−"),
+                TextFont { font: font.clone().unwrap_or_default(), font_size: 18.0, ..default() },
+                TextColor(Color::WHITE),
+            ));
+        });
+        row.spawn((
+            SettingsValueText(cvar),
+            Node { width: Val::Px(90.0), justify_content: JustifyContent::Center, ..default() },
+            Text::new(""),
+            TextFont { font: font.clone().unwrap_or_default(), font_size: 16.0, ..default() },
+            TextColor(Color::srgb(0.55, 0.95, 0.55)),
+        ));
+        row.spawn((
+            Button,
+            menu_action_plus(cvar, step),
+            Node { width: Val::Px(28.0), height: Val::Px(26.0), ..default() },
+            BackgroundColor(Color::srgb(0.2, 0.26, 0.34)),
+            Interaction::None,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Node::default(),
+                Text::new("+"),
+                TextFont { font: font.clone().unwrap_or_default(), font_size: 18.0, ..default() },
+                TextColor(Color::WHITE),
+            ));
+        });
+    });
+}
+
+fn menu_action_plus(cvar: &'static str, step: f32) -> MenuButton {
+    MenuButton(MenuAction::Adjust(cvar, step))
+}
+
+fn toggle_row(
+    p: &mut ChildSpawnerCommands,
+    font: &Option<Handle<Font>>,
+    label: &str,
+    cvar: &'static str,
+) {
+    p.spawn((
+        Node {
+            width: Val::Percent(100.0),
+            height: Val::Px(30.0),
+            align_items: AlignItems::Center,
+            column_gap: Val::Px(8.0),
+            ..default()
+        },
+    ))
+    .with_children(|row| {
+        row.spawn((
+            Node { width: Val::Px(190.0), ..default() },
+            Text::new(label),
+            TextFont { font: font.clone().unwrap_or_default(), font_size: 16.0, ..default() },
+            TextColor(Color::srgb(0.9, 0.9, 0.9)),
+        ));
+        row.spawn((
+            Button,
+            MenuButton(MenuAction::Toggle(cvar)),
+            Node {
+                width: Val::Px(120.0),
+                height: Val::Px(26.0),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgb(0.16, 0.3, 0.4)),
+            Interaction::None,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                SettingsValueText(cvar),
+                Node::default(),
+                Text::new(""),
+                TextFont { font: font.clone().unwrap_or_default(), font_size: 15.0, ..default() },
+                TextColor(Color::WHITE),
+            ));
+        });
+    });
+}
+
+pub fn spawn_settings_ui(mut commands: Commands, ui: Res<Ui>) {
+    let font = ui.font.clone();
+    let f = font.clone().unwrap_or_default();
+    let mut root = commands.spawn((
+        SettingsRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            left: Val::Percent(12.0),
+            top: Val::Percent(8.0),
+            width: Val::Percent(76.0),
+            height: Val::Percent(80.0),
+            flex_direction: FlexDirection::Column,
+            padding: UiRect::all(Val::Px(22.0)),
+            row_gap: Val::Px(6.0),
+            ..default()
+        },
+        BackgroundColor(Color::srgba(0.03, 0.05, 0.08, 0.94)),
+        Visibility::Hidden,
+    ));
+    root.with_children(|p| {
+        p.spawn((
+            Node::default(),
+            Text::new("НАСТРОЙКИ"),
+            TextFont { font: f.clone(), font_size: 30.0, ..default() },
+            TextColor(Color::srgb(0.95, 0.8, 0.3)),
+        ));
+        p.spawn((
+            Node { width: Val::Percent(100.0), flex_direction: FlexDirection::Row, column_gap: Val::Px(24.0), ..default() },
+        )).with_children(|cols| {
+            // ---- left column: mouse ----
+            cols.spawn((
+                Node { width: Val::Percent(48.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(6.0), ..default() },
+            )).with_children(|col| {
+                col.spawn((
+                    Node::default(),
+                    Text::new("Мышь"),
+                    TextFont { font: f.clone(), font_size: 20.0, ..default() },
+                    TextColor(Color::srgb(0.6, 0.85, 1.0)),
+                ));
+                stepper(col, &font, "Чувствительность", "sensitivity", 0.05);
+                stepper(col, &font, "Чувствит. в зуме", "zoom_sensitivity_ratio", 0.05);
+                toggle_row(col, &font, "Инверсия вертикали", "m_invert");
+                toggle_row(col, &font, "Зеркало горизонтали", "m_flip_horizontal");
+                col.spawn((
+                    Node { margin: UiRect::top(Val::Px(14.0)), ..default() },
+                    Text::new("Прицел"),
+                    TextFont { font: f.clone(), font_size: 20.0, ..default() },
+                    TextColor(Color::srgb(0.6, 0.85, 1.0)),
+                ));
+                stepper(col, &font, "Размер", "cl_crosshairsize", 0.25);
+                stepper(col, &font, "Разрыв", "cl_crosshairgap", 0.25);
+                stepper(col, &font, "Толщина", "cl_crosshairthickness", 0.25);
+                stepper(col, &font, "Прозрачность", "cl_crosshairalpha", 15.0);
+            });
+            // ---- right column: crosshair extras + preview ----
+            cols.spawn((
+                Node { width: Val::Percent(52.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(6.0), ..default() },
+            )).with_children(|col| {
+                toggle_row(col, &font, "Точка в центре", "cl_crosshairdot");
+                // color cycle row
+                col.spawn((
+                    Node { width: Val::Percent(100.0), height: Val::Px(30.0), align_items: AlignItems::Center, column_gap: Val::Px(8.0), ..default() },
+                )).with_children(|row| {
+                    row.spawn((
+                        Node { width: Val::Px(190.0), ..default() },
+                        Text::new("Цвет"),
+                        TextFont { font: f.clone(), font_size: 16.0, ..default() },
+                        TextColor(Color::srgb(0.9, 0.9, 0.9)),
+                    ));
+                    row.spawn((
+                        Button,
+                        MenuButton(MenuAction::CycleCrosshairColor(-1.0)),
+                        Node { width: Val::Px(28.0), height: Val::Px(26.0), ..default() },
+                        BackgroundColor(Color::srgb(0.2, 0.26, 0.34)),
+                        Interaction::None,
+                    )).with_children(|b| {
+                        b.spawn((Node::default(), Text::new("−"), TextFont { font: f.clone(), font_size: 18.0, ..default() }, TextColor(Color::WHITE)));
+                    });
+                    row.spawn((
+                        SettingsValueText("cl_crosshaircolor"),
+                        Node { width: Val::Px(90.0), justify_content: JustifyContent::Center, ..default() },
+                        Text::new(""),
+                        TextFont { font: f.clone(), font_size: 16.0, ..default() },
+                        TextColor(Color::srgb(0.55, 0.95, 0.55)),
+                    ));
+                    row.spawn((
+                        Button,
+                        MenuButton(MenuAction::CycleCrosshairColor(1.0)),
+                        Node { width: Val::Px(28.0), height: Val::Px(26.0), ..default() },
+                        BackgroundColor(Color::srgb(0.2, 0.26, 0.34)),
+                        Interaction::None,
+                    )).with_children(|b| {
+                        b.spawn((Node::default(), Text::new("+"), TextFont { font: f.clone(), font_size: 18.0, ..default() }, TextColor(Color::WHITE)));
+                    });
+                });
+                toggle_row(col, &font, "Обводка", "cl_crosshair_drawoutline");
+                stepper(col, &font, "Толщина обводки", "cl_crosshair_outlinethickness", 0.25);
+
+                // live preview box
+                col.spawn((
+                    Node {
+                        width: Val::Px(260.0),
+                        height: Val::Px(160.0),
+                        margin: UiRect::top(Val::Px(16.0)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgb(0.10, 0.12, 0.10)),
+                )).with_children(|pv| {
+                    for _ in 0..4 {
+                        pv.spawn((
+                            SettingsCrossPart,
+                            Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), top: Val::Percent(50.0), ..default() },
+                            BackgroundColor(Color::srgb(0.1, 0.95, 0.2)),
+                            Visibility::Hidden,
+                        ));
+                    }
+                    pv.spawn((
+                        SettingsCrossPart,
+                        Node { position_type: PositionType::Absolute, left: Val::Percent(50.0), top: Val::Percent(50.0), ..default() },
+                        BackgroundColor(Color::srgb(0.1, 0.95, 0.2)),
+                        Visibility::Hidden,
+                    ));
+                    pv.spawn((
+                        Node::default(),
+                        Text::new("предпросмотр"),
+                        TextFont { font: f.clone(), font_size: 12.0, ..default() },
+                        TextColor(Color::srgba(1.0, 1.0, 1.0, 0.4)),
+                    ));
+                });
+            });
+        });
+        // buttons
+        p.spawn((
+            Node { margin: UiRect::top(Val::Px(12.0)), flex_direction: FlexDirection::Row, column_gap: Val::Px(10.0), ..default() },
+        )).with_children(|btns| {
+            btns.spawn((
+                Button,
+                MenuButton(MenuAction::SettingsSave),
+                Node { padding: UiRect::axes(Val::Px(16.0), Val::Px(7.0)), ..default() },
+                BackgroundColor(Color::srgb(0.2, 0.45, 0.25)),
+                Interaction::None,
+            )).with_children(|b| {
+                b.spawn((Node::default(), Text::new("Сохранить в config.cfg"), TextFont { font: f.clone(), font_size: 16.0, ..default() }, TextColor(Color::WHITE)));
+            });
+            btns.spawn((
+                Button,
+                MenuButton(MenuAction::SettingsClose),
+                Node { padding: UiRect::axes(Val::Px(16.0), Val::Px(7.0)), ..default() },
+                BackgroundColor(Color::srgba(0.15, 0.2, 0.28, 0.95)),
+                Interaction::None,
+            )).with_children(|b| {
+                b.spawn((Node::default(), Text::new("Назад"), TextFont { font: f.clone(), font_size: 16.0, ..default() }, TextColor(Color::WHITE)));
+            });
+        });
+    });
+}
+
+/// Shared crosshair geometry: arms (x, y, w, h) and dot flag.
+pub fn crosshair_layout(cfg: &crate::config::Config) -> ([(f32, f32, f32, f32); 4], bool) {
+    let size = cfg.get_f32("cl_crosshairsize").max(0.0);
+    let gap = cfg.get_f32("cl_crosshairgap");
+    let th = cfg.get_f32("cl_crosshairthickness").max(0.5);
+    (
+        [
+            (-(gap + size), -(th / 2.0), size, th),
+            (gap, -(th / 2.0), size, th),
+            (-(th / 2.0), -(gap + size), th, size),
+            (-(th / 2.0), gap, th, size),
+        ],
+        cfg.get_bool("cl_crosshairdot"),
+    )
+}
+
+/// Refresh value labels + crosshair preview on the settings screen.
+pub fn update_settings(
+    cfg: Res<Config>,
+    input: Res<crate::InputState>,
+    mut values: Query<(&SettingsValueText, &mut Text)>,
+    mut parts: Query<(&mut Node, &mut BackgroundColor, &mut Visibility), With<SettingsCrossPart>>,
+) {
+    // Preview parts force their own visibility, so while the screen is closed
+    // they must be explicitly hidden — otherwise they render at screen center.
+    if !input.settings_open {
+        for (_, mut bg, mut vis) in parts.iter_mut() {
+            *vis = Visibility::Hidden;
+            bg.0 = Color::srgb(0.1, 0.95, 0.2);
+        }
+        return;
+    }
+    let fmt_val = |cvar: &str| -> String {
+        match cvar {
+            "sensitivity" => format!("{:.2}", cfg.get_f32(cvar)),
+            "zoom_sensitivity_ratio" => format!("{:.2}", cfg.get_f32(cvar)),
+            "cl_crosshairsize" | "cl_crosshairgap" | "cl_crosshairthickness" | "cl_crosshair_outlinethickness" => {
+                format!("{:.2}", cfg.get_f32(cvar))
+            }
+            "cl_crosshairalpha" => format!("{}", cfg.get_f32(cvar) as i32),
+            "cl_crosshaircolor" => match cfg.get_u32(cvar) {
+                0 => "красный".into(),
+                1 => "зелёный".into(),
+                2 => "жёлтый".into(),
+                3 => "синий".into(),
+                4 => "циан".into(),
+                _ => "свой".into(),
+            },
+            other => (if cfg.get_bool(other) { "ВКЛ" } else { "ВЫКЛ" }).to_string(),
+        }
+    };
+    for (tag, mut t) in values.iter_mut() {
+        **t = fmt_val(tag.0);
+    }
+    // preview
+    let (arms, dot) = crosshair_layout(&cfg);
+    let color = crosshair_color_cfg(&cfg);
+    let alpha = if cfg.get_bool("cl_crosshairusealpha") {
+        cfg.get_f32("cl_crosshairalpha") / 255.0
+    } else {
+        1.0
+    };
+    let outline = cfg.get_bool("cl_crosshair_drawoutline");
+    let ot = cfg.get_f32("cl_crosshair_outlinethickness").max(0.5);
+    let ch_size = cfg.get_f32("cl_crosshairsize");
+    for (i, (mut node, mut bg, mut vis)) in parts.iter_mut().enumerate().take(5) {
+        let (x, y, w, h) = arms[i.min(3)];
+        let (x, y, w, h, show) = if i < 4 {
+            (x, y, w, h, ch_size > 0.0)
+        } else {
+            let th = cfg.get_f32("cl_crosshairthickness").max(0.5);
+            (-(th / 2.0), -(th / 2.0), th, th, dot && ch_size > 0.0)
+        };
+        node.margin = UiRect { left: Val::Px(x), top: Val::Px(y), ..default() };
+        node.width = Val::Px(w.max(0.0));
+        node.height = Val::Px(h.max(0.0));
+        bg.0 = color.with_alpha(alpha);
+        *vis = if show { Visibility::Visible } else { Visibility::Hidden };
+    }
+    let _ = outline;
+    let _ = ot;
+}
+
+pub fn crosshair_color_cfg(cfg: &Config) -> Color {
+    match cfg.get_u32("cl_crosshaircolor") {
+        0 => Color::srgb(0.8, 0.1, 0.1),
+        2 => Color::srgb(0.95, 0.9, 0.1),
+        3 => Color::srgb(0.2, 0.4, 0.95),
+        4 => Color::srgb(0.2, 0.9, 0.9),
+        5 => Color::srgb(
+            cfg.get_f32("cl_crosshaircolor_r") / 255.0,
+            cfg.get_f32("cl_crosshaircolor_g") / 255.0,
+            cfg.get_f32("cl_crosshaircolor_b") / 255.0,
+        ),
+        _ => Color::srgb(0.1, 0.95, 0.2),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,7 +1001,7 @@ pub fn update_killfeed(
             let kn = r.killer.map(|k| name_lookup(&world, k)).unwrap_or_else(|| "мир".into());
             let vn = name_lookup(&world, r.victim);
             let hs = if r.headshot { " ✷" } else { "" };
-            s.push_str(&format!("{kn} [{:?}{}] {vn}\n", r.weapon, hs));
+            s.push_str(&format!("{kn} [{}{}] {vn}\n", def(r.weapon).name, hs));
         }
         **t = s;
     }
@@ -675,7 +1080,20 @@ pub fn update_crosshair(
     let show = alive && !scoped && !input.console_open && !input.chat_open && !input.buy_open;
 
     let size = cfg.get_f32("cl_crosshairsize").max(0.5);
-    let gap = cfg.get_f32("cl_crosshairgap");
+    let mut gap = cfg.get_f32("cl_crosshairgap");
+    // Dynamic spread: gap opens with fire inaccuracy, movement and airtime.
+    if let Some(p) = pred.as_ref() {
+        let s = &p.state;
+        let mut spread = s.fire.inaccuracy_fire * 6.0;
+        spread += (s.horizontal_speed() / 250.0).min(1.0) * 4.0;
+        if !s.on_ground {
+            spread += 6.0;
+        }
+        if s.ducking {
+            spread *= 0.5;
+        }
+        gap += spread;
+    }
     let th = cfg.get_f32("cl_crosshairthickness").max(0.5);
     let dot = cfg.get_bool("cl_crosshairdot");
     let outline = cfg.get_bool("cl_crosshair_drawoutline");
@@ -809,32 +1227,18 @@ pub fn update_radar(
 }
 
 pub fn update_overlays(
-    mut fx: ResMut<FxTimers>,
-    mut world: ResMut<NetWorld>,
+    fx: Res<FxTimers>,
+    world: Res<NetWorld>,
     time: Res<Time>,
     pred: Option<Res<Prediction>>,
     mut bgs: ParamSet<(Query<&mut BackgroundColor, With<BlindNode>>, Query<&mut BackgroundColor, With<FlashNode>>)>,
     mut prog_node: Query<&mut Node, With<ProgressBar>>,
-    texts: Query<&mut Text>,
+    mut prog_root: Query<&mut Visibility, With<ProgressRoot>>,
+    mut prog_label: Query<&mut Text, With<ProgressLabel>>,
     input: Res<InputState>,
 ) {
-    // Events → timers.
-    let drained: Vec<rust_strike_core::GameEvent> = world.events.drain(..).collect();
-    for e in drained {
-        match e {
-            rust_strike_core::GameEvent::Blind { pid, secs } => {
-                if pid == world.my_id {
-                    fx.blind_until = time.elapsed_secs() + secs.max(0.0);
-                }
-            }
-            rust_strike_core::GameEvent::PlayerHurt { pid, .. } => {
-                if pid == world.my_id {
-                    fx.flash_until = time.elapsed_secs() + 0.35;
-                }
-            }
-            _ => {}
-        }
-    }
+    // Blind/flash timers are set by audio::dispatch_game_events — the single
+    // consumer of world.events.
 
     // Blind from server state as well.
     let mut blind_alpha = if fx.blind_until > time.elapsed_secs() {
@@ -877,6 +1281,12 @@ pub fn update_overlays(
             node.width = Val::Percent(0.0);
         }
     }
+    if let Ok(mut v) = prog_root.single_mut() {
+        v.set_visibility(frac.is_some());
+    }
+    if let Ok(mut t) = prog_label.single_mut() {
+        **t = frac.map(|(_, label)| label.to_string()).unwrap_or_default();
+    }
     let _ = (input, pred);
 }
 
@@ -885,15 +1295,15 @@ pub fn update_overlays(
 // ---------------------------------------------------------------------------
 
 pub fn update_menus(
-    commands: Commands,
     mut input: ResMut<InputState>,
     focus: Res<crate::WindowFocus>,
+    mut cfg: ResMut<crate::config::Config>,
     app_team: Res<crate::AppArgs>,
     handle: Res<NetHandle>,
     world: Res<NetWorld>,
     state: Res<State<AppState>>,
     mut next_state: ResMut<NextState<AppState>>,
-    mut buttons: Query<(&Interaction, &MenuButton)>,
+    buttons: Query<(Entity, &Interaction, &MenuButton)>,
     mut vis: ParamSet<(
         Query<&mut Visibility, With<MenuRoot>>,
         Query<&mut Visibility, With<TeamRoot>>,
@@ -901,11 +1311,13 @@ pub fn update_menus(
         Query<&mut Visibility, With<BuyRoot>>,
         Query<&mut Visibility, With<ConsoleRoot>>,
         Query<&mut Visibility, With<ScopeRoot>>,
+        Query<&mut Visibility, With<SettingsRoot>>,
     )>,
     mut cursor: Query<&mut CursorOptions>,
     mut quit_msg: Option<MessageWriter<AppExit>>,
     mut cursor_gen: Local<u32>,
     mut reapply_frames: Local<u8>,
+    mut pressed_prev: Local<HashSet<Entity>>,
 ) {
     let playing = state.get() == &AppState::Playing;
     let my_team = world.my_snap_state().and_then(|m| m.team);
@@ -939,12 +1351,19 @@ pub fn update_menus(
         v.set_visibility(playing && world.my_snap_state().map(|m| m.zoom > 0).unwrap_or(false));
     }
 
+    if let Ok(mut v) = vis.p5().single_mut() {
+        v.set_visibility(playing && world.my_snap_state().map(|m| m.zoom > 0).unwrap_or(false) && !input.settings_open);
+    }
+    if let Ok(mut v) = vis.p6().single_mut() {
+        v.set_visibility(input.settings_open);
+    }
     let want_cursor = !playing
         || input.chat_open
         || input.console_open
         || input.pause_open
         || input.team_menu_open
-        || input.buy_open;
+        || input.buy_open
+        || input.settings_open;
     // Windows drops the pointer grab when the window loses focus; Bevy only
     // applies CursorOptions on value change, so after Alt-Tab the cursor
     // would stay visible forever. On focus gain: set None for one frame so
@@ -969,8 +1388,15 @@ pub fn update_menus(
         }
     }
 
-    for (interaction, mb) in buttons.iter_mut() {
+    // Bevy 0.17 keeps Interaction::Pressed every frame the button is held;
+    // act only on the press edge (entity newly entered the Pressed set).
+    let mut pressed_now = HashSet::new();
+    for (ent, interaction, mb) in buttons.iter() {
         if *interaction != Interaction::Pressed {
+            continue;
+        }
+        pressed_now.insert(ent);
+        if pressed_prev.contains(&ent) {
             continue;
         }
         match mb.0 {
@@ -978,7 +1404,8 @@ pub fn update_menus(
                 handle.to_net.send(ToNet::Connect { name: connect_name() }).ok();
             }
             MenuAction::ImportCs2 => {
-                let mut cfg = Config::new();
+                // Import into the ACTIVE config so settings apply immediately;
+                // persisting stays with the SettingsSave button.
                 let report = import_cs2_config(&mut cfg);
                 for l in report {
                     println!("[cs2_import] {l}");
@@ -1008,8 +1435,49 @@ pub fn update_menus(
                 handle.to_net.send(ToNet::Reliable(rust_strike_net::ClientRelMsg::Restart)).ok();
                 input.pause_open = false;
             }
+            MenuAction::SettingsOpen => {
+                input.settings_open = true;
+                input.pause_open = false;
+                input.team_menu_open = false;
+                input.buy_open = false;
+                input.console_open = false;
+                input.clear_held_buttons();
+            }
+            MenuAction::SettingsClose => input.settings_open = false,
+            MenuAction::SettingsSave => {
+                let mut cfg2 = cfg.clone();
+                match crate::config::save_config(&cfg2, std::path::Path::new("cfg/config.cfg")) {
+                    Ok(()) => println!("[cfg] настройки сохранены в cfg/config.cfg"),
+                    Err(e) => println!("[cfg] не удалось сохранить: {e}"),
+                }
+                let _ = &mut cfg2;
+            }
+            MenuAction::Adjust(cvar, delta) => {
+                let v = cfg.get_f32(cvar);
+                let nv = match cvar {
+                    "sensitivity" => (v + delta).clamp(0.05, 8.0),
+                    "zoom_sensitivity_ratio" => (v + delta).clamp(0.1, 3.0),
+                    "cl_crosshairsize" => (v + delta).clamp(0.0, 14.0),
+                    "cl_crosshairgap" => (v + delta).clamp(-6.0, 14.0),
+                    "cl_crosshairthickness" => (v + delta).clamp(0.5, 6.0),
+                    "cl_crosshair_outlinethickness" => (v + delta).clamp(0.5, 4.0),
+                    "cl_crosshairalpha" => (v + delta).clamp(0.0, 255.0),
+                    _ => v,
+                };
+                cfg.set(cvar, &format!("{:.2}", nv));
+            }
+            MenuAction::Toggle(cvar) => {
+                let nv = !cfg.get_bool(cvar);
+                cfg.set(cvar, if nv { "1" } else { "0" });
+            }
+            MenuAction::CycleCrosshairColor(dir) => {
+                let v = cfg.get_u32("cl_crosshaircolor");
+                let nv = if dir > 0.0 { v + 1 } else { v + 5 };
+                cfg.set("cl_crosshaircolor", &(nv % 6).to_string());
+            }
         }
     }
+    *pressed_prev = pressed_now;
 }
 
 fn connect_name() -> String {

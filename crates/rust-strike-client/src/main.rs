@@ -1,11 +1,15 @@
 //! rust-strike-client — Bevy front-end: raw-ish mouse input with CS2 sensitivity
 //! math, 128 Hz client prediction, interpolation, HUD, console, menus.
 
+mod audio;
 mod config;
 mod hud;
+mod hud_fx;
 mod net;
 mod render;
 mod sim;
+mod textures;
+mod viewmodels;
 
 use std::collections::VecDeque;
 
@@ -18,6 +22,7 @@ use rust_strike_core::player::{CmdEvent, PlayerState};
 use rust_strike_core::{movement, weapons, Map, PlayerCmd};
 use rust_strike_net::Snapshot;
 
+use audio::{LocalSoundQueue, SoundAssets, SoundQueue};
 use config::{Config, ExecContext};
 use net::{FromNet, NetHandle, ToNet};
 use sim::{NetWorld, Prediction};
@@ -50,11 +55,19 @@ pub struct InputState {
     pub console_buf: String,
     pub team_menu_open: bool,
     pub pause_open: bool,
+    pub settings_open: bool,
     /// Rows of the buy menu currently hovered/purchase requests.
     pub buy_requests: Vec<rust_strike_core::round::BuyItem>,
 }
 
 impl InputState {
+    /// Drop held movement/fire buttons when an overlay takes over input,
+    /// so keys released while typing can't stick (M2u).
+    pub fn clear_held_buttons(&mut self) {
+        self.buttons &= !(btn::FORWARD | btn::BACK | btn::MOVELEFT | btn::MOVERIGHT
+            | btn::JUMP | btn::DUCK | btn::WALK | btn::ATTACK | btn::ATTACK2);
+    }
+
     fn press_command(&mut self, cmd: &str, tick_frac: f32, predicted: &PlayerState) {
         match cmd {
             "+forward" => self.buttons |= btn::FORWARD,
@@ -67,10 +80,17 @@ impl InputState {
             "+use" => self.buttons |= btn::USE,
             "+reload" => self.buttons |= btn::RELOAD,
             "+attack" => {
+                // Menus own the input: no firing through buy/settings/pause (M3u).
+                if self.buy_open || self.settings_open || self.pause_open {
+                    return;
+                }
                 self.buttons |= btn::ATTACK;
                 self.events.push(CmdEvent::Shoot { frac: tick_frac });
             }
             "+attack2" => {
+                if self.buy_open || self.settings_open || self.pause_open {
+                    return;
+                }
                 self.buttons |= btn::ATTACK2;
                 if weapons::def(predicted.inv.active_id()).scoped {
                     self.events.push(CmdEvent::ZoomToggle);
@@ -84,22 +104,37 @@ impl InputState {
             "slot3" => self.events.push(CmdEvent::SelectSlot { slot: 3 }),
             "slot4" => self.events.push(CmdEvent::SelectSlot { slot: 4 }),
             "slot5" => self.events.push(CmdEvent::SelectSlot { slot: 5 }),
+            "slot6" => self.events.push(CmdEvent::SelectSlot { slot: 6 }),
+            "slot7" => self.events.push(CmdEvent::SelectSlot { slot: 7 }),
+            "slot8" => self.events.push(CmdEvent::SelectSlot { slot: 8 }),
+            "slot9" => self.events.push(CmdEvent::SelectSlot { slot: 9 }),
+            "slot0" => self.events.push(CmdEvent::SelectSlot { slot: 0 }),
             "drop" => self.events.push(CmdEvent::DropWeapon),
             "buymenu" => {
                 self.buy_open = !self.buy_open;
+                if self.buy_open {
+                    self.clear_held_buttons();
+                }
                 println!("[input] buy menu -> {}", if self.buy_open { "open" } else { "closed" });
             }
-            "toggleconsole" => self.console_open = !self.console_open,
+            "toggleconsole" => {
+                self.console_open = !self.console_open;
+                if self.console_open {
+                    self.clear_held_buttons();
+                }
+            }
             "lastinv" => {} // handled by HUD-less shortcut below (MVP: slot cycle)
             "say" => {
                 self.chat_open = true;
                 self.chat_team_only = false;
                 self.chat_buf.clear();
+                self.clear_held_buttons();
             }
             "say_team" => {
                 self.chat_open = true;
                 self.chat_team_only = true;
                 self.chat_buf.clear();
+                self.clear_held_buttons();
             }
             "teammenu" => self.team_menu_open = !self.team_menu_open,
             _ => {}
@@ -168,6 +203,14 @@ pub struct AppArgs {
     pub open_buy: bool,
     /// Hold W forever (--autorun, testing).
     pub autorun: bool,
+    /// Select a slot N seconds after connect (--slot N, testing).
+    pub select_slot: Option<u8>,
+    /// Buy an item after connect (--buy <name>, testing).
+    pub buy_item: Option<String>,
+    /// Open the settings screen after connect (--settings, testing).
+    pub open_settings: bool,
+    /// Save 3 frames to disk after connect (--autoshot, testing).
+    pub autoshot: bool,
 }
 
 /// Whether the primary window currently has keyboard/mouse focus.
@@ -200,13 +243,33 @@ fn main() {
     let mut team = None;
     let mut open_buy = false;
     let mut autorun = false;
+    let mut select_slot = None;
+    let mut buy_item = None;
+    let mut open_settings = false;
+    let mut autoshot = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "connect" => connect = args.get(i + 1).cloned(),
             "--team" | "-t" => team = args.get(i + 1).cloned(),
-            "--buy" => open_buy = true,
             "--autorun" => autorun = true,
+            "--slot" => {
+                i += 1;
+                select_slot = args.get(i).and_then(|v| v.parse().ok());
+            }
+            "--buy" => {
+                // `--buy <item>` auto-purchases that item after spawn; a bare
+                // `--buy` opens the buy menu.
+                match args.get(i + 1) {
+                    Some(v) if !v.starts_with('-') => {
+                        i += 1;
+                        buy_item = Some(v.clone());
+                    }
+                    _ => open_buy = true,
+                }
+            }
+            "--settings" => open_settings = true,
+            "--autoshot" => autoshot = true,
             other => {
                 let _ = other;
             }
@@ -253,7 +316,24 @@ fn main() {
     .insert_resource(InputState::default())
     .insert_resource(RenderState::default())
     .insert_resource(KillFeed::default())
-    .insert_resource(AppArgs { connect, team, open_buy, autorun })
+    .insert_resource(SoundQueue::default())
+    .insert_resource(LocalSoundQueue::default())
+    .insert_resource(viewmodels::VmSpring::default())
+    .init_resource::<SoundAssets>()
+    .init_resource::<render::GfxCache>()
+    .init_resource::<render::MapAssets>()
+    .init_resource::<render::BattleFx>()
+    .init_resource::<hud_fx::Feedback>()
+    .insert_resource(AppArgs {
+        connect,
+        team,
+        open_buy,
+        autorun,
+        select_slot,
+        buy_item,
+        open_settings,
+        autoshot,
+    })
     .insert_resource(WindowFocus::default())
     .insert_resource(FullscreenToggle {
         saved_mode: bevy::window::WindowMode::Windowed,
@@ -279,7 +359,14 @@ fn main() {
         .insert_resource(NetTarget(target))
         .add_message::<KillFeedRow>()
         .add_message::<ConsoleLine>()
-        .add_systems(Startup, (render::setup_scene, hud::setup_ui))
+        .add_systems(
+            Startup,
+            (
+                render::setup_scene,
+                (hud::setup_ui, hud::spawn_settings_ui).chain(),
+                audio::startup_sounds,
+            ),
+        )
         .add_systems(Update, (render::bind_ui_camera, track_focus))
         .add_systems(Update, render::scene_census)
         .add_systems(
@@ -294,19 +381,23 @@ fn main() {
             Update,
             (
                 handle_net_messages,
+                audio::dispatch_game_events,
                 input_system,
                 sim_tick,
                 interp_players,
                 render::update_map,
                 render::spawn_players,
                 render::move_players,
+                render::animate_soldiers,
+                render::update_held_weapons,
                 render::update_fx,
+                render::update_battle_fx,
+                render::animate_battle_fx,
                 render::update_camera,
-                render::update_viewmodel,
+                viewmodels::update_viewmodel,
             )
                 .chain(),
         )
-        .add_systems(Update, (track_focus, render::bind_ui_camera, render::scene_census))
         .add_systems(
             Update,
             (
@@ -317,8 +408,9 @@ fn main() {
                 hud::update_console,
             ),
         )
-        .add_systems(Update, (hud::update_crosshair, hud::update_radar, hud::update_overlays))
-        .add_systems(Update, (hud::update_menus, auto_screenshot, fps_limiter));
+        .add_systems(Update, (hud::update_crosshair, hud::update_settings, hud::update_radar, hud::update_overlays, hud_fx::draw_feedback).chain())
+        .add_systems(Update, (hud::update_menus, auto_screenshot, fps_limiter))
+        .add_systems(Update, (audio::play_sounds, audio::bomb_beeps));
 
     println!(
         "[app] plugins: ui={} render={} sprite={}",
@@ -481,29 +573,49 @@ pub fn load_map(name: &str) -> Map {
 // Input → binds
 // ---------------------------------------------------------------------------
 
-fn key_name(code: KeyCode) -> Option<&'static str> {
+/// `shift` only affects text input (uppercase, `_`, `:`); bind lookup always
+/// passes false so shifted keys keep their binds. Cyrillic is wave 2
+/// (ReceivedCharacter), not here.
+fn key_name(code: KeyCode, shift: bool) -> Option<&'static str> {
     use KeyCode::*;
+    let (lo, up) = match code {
+        KeyA => ("a", "A"),
+        KeyB => ("b", "B"),
+        KeyC => ("c", "C"),
+        KeyD => ("d", "D"),
+        KeyE => ("e", "E"),
+        KeyF => ("f", "F"),
+        KeyG => ("g", "G"),
+        KeyH => ("h", "H"),
+        KeyI => ("i", "I"),
+        KeyJ => ("j", "J"),
+        KeyK => ("k", "K"),
+        KeyL => ("l", "L"),
+        KeyM => ("m", "M"),
+        KeyN => ("n", "N"),
+        KeyO => ("o", "O"),
+        KeyP => ("p", "P"),
+        KeyQ => ("q", "Q"),
+        KeyR => ("r", "R"),
+        KeyS => ("s", "S"),
+        KeyT => ("t", "T"),
+        KeyU => ("u", "U"),
+        KeyV => ("v", "V"),
+        KeyW => ("w", "W"),
+        KeyX => ("x", "X"),
+        KeyY => ("y", "Y"),
+        KeyZ => ("z", "Z"),
+        _ => ("", ""),
+    };
+    if !lo.is_empty() {
+        return Some(if shift { up } else { lo });
+    }
     Some(match code {
-        KeyW => "w",
-        KeyA => "a",
-        KeyS => "s",
-        KeyD => "d",
         Space => "space",
         ControlLeft | ControlRight => "ctrl",
         ShiftLeft | ShiftRight => "shift",
         AltLeft | AltRight => "alt",
         Tab => "tab",
-        KeyE => "e",
-        KeyR => "r",
-        KeyB => "b",
-        KeyG => "g",
-        KeyQ => "q",
-        KeyF => "f",
-        KeyY => "y",
-        KeyU => "u",
-        KeyM => "m",
-        KeyX => "x",
-        KeyT => "t",
         Digit1 => "1",
         Digit2 => "2",
         Digit3 => "3",
@@ -517,8 +629,11 @@ fn key_name(code: KeyCode) -> Option<&'static str> {
         Escape => "escape",
         Backquote => "grave",
         Enter => "enter",
-        Minus => "-",
+        Minus => if shift { "_" } else { "-" },
         Equal => "=",
+        Period => ".",
+        Semicolon => if shift { ":" } else { ";" },
+        Slash => "/",
         _ => return None,
     })
 }
@@ -527,7 +642,7 @@ fn input_system(
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
-    cfg: Res<Config>,
+    mut cfg: ResMut<Config>,
     mut input: ResMut<InputState>,
     mut pred: Option<ResMut<Prediction>>,
     handle: Res<NetHandle>,
@@ -545,7 +660,9 @@ fn input_system(
     // unfocused — ignore them (and drop them) unless we own the mouse.
     if let Some(pred) = pred.as_mut() {
         let typing = input.chat_open || input.console_open;
-        let own_mouse = focus.focused && pred.active && !typing && !input.pause_open;
+        // Menus own the mouse: no camera spin while buy/settings/team/pause (M3u).
+        let own_mouse = focus.focused && pred.active && !typing && !input.pause_open
+            && !input.buy_open && !input.settings_open && !input.team_menu_open;
         if own_mouse {
             let sens = cfg.get_f32("sensitivity");
             let myaw = cfg.get_f32("m_yaw");
@@ -611,10 +728,32 @@ fn input_system(
         }
     }
 
+    // --- releases: always processed, even while typing/menus are open, ---
+    // --- otherwise keys stick after the overlay closes (M2u).           ---
+    for code in keys.get_just_released() {
+        if let Some(name) = key_name(*code, false) {
+            if let Some(cmd) = cfg.binds.get(name).cloned() {
+                input.release_command(&cmd);
+            }
+        }
+    }
+    for btn_code in mouse.get_just_released() {
+        let name = match btn_code {
+            MouseButton::Left => "mouse1",
+            MouseButton::Right => "mouse2",
+            MouseButton::Middle => "mouse3",
+            _ => continue,
+        };
+        if let Some(cmd) = cfg.binds.get(name).cloned() {
+            input.release_command(&cmd);
+        }
+    }
+
     // --- console typing ---
     if input.console_open {
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
         for code in keys.get_just_pressed() {
-            if let Some(name) = key_name(*code) {
+            if let Some(name) = key_name(*code, shift) {
                 match name {
                     "enter" => {
                         let line = std::mem::take(&mut input.console_buf);
@@ -626,7 +765,7 @@ fn input_system(
                             console_log.write(ConsoleLine { text: l });
                         }
                         for cmd in ctx.app_commands {
-                            run_app_command(&cmd, &mut input, &handle, &mut app_exit);
+                            run_app_command(&cmd, &mut input, &handle, &mut app_exit, &mut cfg, &mut console_log);
                         }
                     }
                     "space" => input.console_buf.push(' '),
@@ -634,10 +773,6 @@ fn input_system(
                     other => {
                         if other.len() == 1 {
                             input.console_buf.push_str(other);
-                        } else if other == "-" {
-                            input.console_buf.push('-');
-                        } else if other == "=" {
-                            input.console_buf.push('=');
                         }
                     }
                 }
@@ -651,8 +786,9 @@ fn input_system(
 
     // --- chat typing ---
     if input.chat_open {
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
         for code in keys.get_just_pressed() {
-            if let Some(name) = key_name(*code) {
+            if let Some(name) = key_name(*code, shift) {
                 match name {
                     "enter" => {
                         let text = std::mem::take(&mut input.chat_buf);
@@ -684,19 +820,18 @@ fn input_system(
     }
 
     // --- keyboard & mouse binds ---
-    let tick_frac = 0.5;
+    // Sub-tick: fraction of the current simulation tick already elapsed at
+    // press time (prediction accumulator) — the server back-extrapolates the
+    // shot origin by (1 - frac) of a tick.
+    let tick_frac = pred
+        .as_ref()
+        .map(|p| (p.accum * rust_strike_core::consts::DEFAULT_TICK_RATE as f32).clamp(0.0, 1.0))
+        .unwrap_or(0.5);
     if let Some(pred_ref) = pred.as_ref() {
         for code in keys.get_just_pressed() {
-            if let Some(name) = key_name(*code) {
+            if let Some(name) = key_name(*code, false) {
                 if let Some(cmd) = cfg.binds.get(name).cloned() {
                     input.press_command(&cmd, tick_frac, &pred_ref.state);
-                }
-            }
-        }
-        for code in keys.get_just_released() {
-            if let Some(name) = key_name(*code) {
-                if let Some(cmd) = cfg.binds.get(name).cloned() {
-                    input.release_command(&cmd);
                 }
             }
         }
@@ -711,27 +846,22 @@ fn input_system(
                 input.press_command(&cmd, tick_frac, &pred_ref.state);
             }
         }
-        for btn_code in mouse.get_just_released() {
-            let name = match btn_code {
-                MouseButton::Left => "mouse1",
-                MouseButton::Right => "mouse2",
-                _ => continue,
-            };
-            if let Some(cmd) = cfg.binds.get(name).cloned() {
-                input.release_command(&cmd);
-            }
-        }
     }
 
-    // Test helper: keep walking forward.
+    // Test helper: walk forward and fire.
     if app_args.autorun && app_state.get() == &AppState::Playing {
-        input.buttons |= btn::FORWARD;
+        input.buttons |= btn::FORWARD | btn::ATTACK;
     }
 
-    // Escape closes menus.
+    // Escape closes menus (settings first, then pause).
     if keys.just_pressed(KeyCode::Escape) {
-        if app_state.get() == &AppState::Playing {
+        if input.settings_open {
+            input.settings_open = false;
+        } else if app_state.get() == &AppState::Playing {
             input.pause_open = !input.pause_open;
+            if input.pause_open {
+                input.clear_held_buttons();
+            }
             input.buy_open = false;
             input.team_menu_open = false;
         }
@@ -743,6 +873,8 @@ fn run_app_command(
     input: &mut InputState,
     handle: &NetHandle,
     exit: &mut MessageWriter<AppExit>,
+    cfg: &mut Config,
+    console_log: &mut MessageWriter<ConsoleLine>,
 ) {
     let mut toks = cmd.split_whitespace();
     match toks.next().unwrap_or("") {
@@ -759,6 +891,13 @@ fn run_app_command(
         "jointeam_t" => { handle.to_net.send(ToNet::Reliable(rust_strike_net::ClientRelMsg::JoinTeam { team: 0 })).ok(); }
         "jointeam_ct" => { handle.to_net.send(ToNet::Reliable(rust_strike_net::ClientRelMsg::JoinTeam { team: 1 })).ok(); }
         "restart" => { handle.to_net.send(ToNet::Reliable(rust_strike_net::ClientRelMsg::Restart)).ok(); }
+        "cs2_import" => {
+            // Import into the ACTIVE config (same mechanism as the menu button);
+            // persisting stays with the SettingsSave button.
+            for l in config::import_cs2_config(cfg) {
+                console_log.write(ConsoleLine { text: format!("[cs2_import] {l}") });
+            }
+        }
         _ => {}
     }
 }
@@ -769,12 +908,16 @@ fn run_app_command(
 
 fn sim_tick(
     time: Res<Time>,
+    app_args: Res<AppArgs>,
+    mut did_auto: Local<bool>,
     mut pred: Option<ResMut<Prediction>>,
-    mut world: ResMut<NetWorld>,
+    world: ResMut<NetWorld>,
     mut input: ResMut<InputState>,
+    mut local_sounds: ResMut<LocalSoundQueue>,
     handle: Res<NetHandle>,
     cfg: Res<Config>,
     app_state: Res<State<AppState>>,
+    autorun: Res<AppArgs>,
 ) {
     let Some(pred) = pred.as_mut() else { return };
     let Some(map) = world.map.clone() else { return };
@@ -793,6 +936,25 @@ fn sim_tick(
 
         // Weapon switch via slot keys while buy menu digits are free.
         let mut events = std::mem::take(&mut input.events);
+        if !*did_auto && pred.state.alive && time.elapsed_secs_f64() > 4.0 {
+            *did_auto = true;
+            if let Some(slot) = app_args.select_slot {
+                events.push(CmdEvent::SelectSlot { slot });
+                println!("[auto] selected slot {slot}");
+            }
+            if let Some(item) = &app_args.buy_item {
+                if let Some(b) = rust_strike_core::round::BuyItem::parse(item) {
+                    events.push(CmdEvent::Buy { item: b });
+                    println!("[auto] bought {item}");
+                }
+            }
+        }
+        if app_args.open_settings && time.elapsed_secs_f64() > 5.0 {
+            input.settings_open = true;
+        }
+        if autorun.autorun && pred.local_tick % 15 == 0 {
+            events.push(CmdEvent::Shoot { frac: 0.5 });
+        }
         if input.buy_open {
             // number keys buy items when the menu is open
             for e in events.iter_mut() {
@@ -824,15 +986,27 @@ fn sim_tick(
                 weapons::finish_reload(&mut pred.state);
             }
             if input.buttons & btn::RELOAD != 0 {
-                weapons::start_reload(&mut pred.state, local_tick);
+                if weapons::start_reload(&mut pred.state, local_tick) {
+                    local_sounds.reload_started = true;
+                }
             }
             let auto = weapons::def(pred.state.inv.active_id()).auto && input.buttons & btn::ATTACK != 0;
             let mut fired = false;
             for e in &events {
-                if matches!(e, CmdEvent::Shoot { .. } | CmdEvent::AltShoot { .. }) {
-                    let _ = weapons::fire(&mut pred.state, local_tick, false);
-                    fired = true;
-                    break;
+                match e {
+                    CmdEvent::ZoomToggle => {
+                        local_sounds.zoomed = true;
+                    }
+                    CmdEvent::Shoot { .. } | CmdEvent::AltShoot { .. } => {
+                        let was_empty =
+                            pred.state.inv.active_inst().map(|i| i.mag == 0).unwrap_or(false);
+                        let shot = weapons::fire(&mut pred.state, local_tick, false);
+                        if shot.is_none() && was_empty {
+                            local_sounds.dry_fire = true;
+                        }
+                        fired = true;
+                    }
+                    _ => {}
                 }
             }
             if auto && !fired {
@@ -840,11 +1014,24 @@ fn sim_tick(
             }
         }
         let local_tick = pred.local_tick;
-        pred.pending.push_back((local_tick, cmd.clone()));
-        while pred.pending.len() > 256 {
-            pred.pending.pop_front();
+        // Gate cmd sending until the server has spawned us. The server applies
+        // cmd.yaw/pitch as ABSOLUTE values (world.rs tick loop), so early cmds
+        // carrying the default yaw=0 would overwrite the spawn view angles the
+        // server assigned from the map. The first snapshot containing our alive
+        // entry carries the spawn yaw; reconcile adopts it on the alive
+        // transition, and handle_net_messages runs before sim_tick in the same
+        // frame -- so by the time this gate opens, pred.state.yaw is correct.
+        let synced = world
+            .latest()
+            .map(|s| s.my_id != 255 && s.players.iter().any(|p| p.id == s.my_id && p.alive))
+            .unwrap_or(false);
+        if synced {
+            pred.pending.push_back((local_tick, cmd.clone()));
+            while pred.pending.len() > 256 {
+                pred.pending.pop_front();
+            }
+            handle.to_net.send(ToNet::Cmd(cmd)).ok();
         }
-        handle.to_net.send(ToNet::Cmd(cmd)).ok();
     }
 
     // Reload prediction (visual only, server authoritative).
@@ -872,7 +1059,7 @@ fn buy_slot_item(slot: u8) -> Option<rust_strike_core::round::BuyItem> {
 // Interpolation of remote players into RenderState
 // ---------------------------------------------------------------------------
 
-fn interp_players(mut world: ResMut<NetWorld>, cfg: Res<Config>, mut rs: ResMut<RenderState>) {
+fn interp_players(world: ResMut<NetWorld>, cfg: Res<Config>, mut rs: ResMut<RenderState>) {
     rs.players.clear();
     rs.grenades.clear();
     rs.smokes.clear();
@@ -924,8 +1111,10 @@ fn interp_players(mut world: ResMut<NetWorld>, cfg: Res<Config>, mut rs: ResMut<
             let d = ((b.yaw - a.yaw + 540.0) % 360.0) - 180.0;
             yaw = a.yaw + d * f;
         }
+        let speed = a.map(|av| av.vel.xz().length()).unwrap_or(b.vel.xz().length());
         rs.players.push(render::PlayerView {
             id: b.id,
+            weapon: b.weapon_id,
             team: b.team,
             pos: lerp_pos(a),
             yaw,
@@ -935,6 +1124,8 @@ fn interp_players(mut world: ResMut<NetWorld>, cfg: Res<Config>, mut rs: ResMut<
             health: b.health,
             has_bomb: b.has_bomb,
             has_c4_visible: matches!(newer.bomb, rust_strike_core::round::BombState::Planted { .. }) == false && b.has_bomb,
+            speed,
+            on_ground: b.on_ground,
         });
     }
 
@@ -1004,15 +1195,18 @@ pub struct ConsoleLine {
 fn auto_screenshot(
     time: Res<Time>,
     world: Res<NetWorld>,
+    args: Res<AppArgs>,
     mut shot: ResMut<AutoShot>,
     mut commands: Commands,
 ) {
-    if shot.done {
+    // Opt-in only (--autoshot): GPU readback stalls normal sessions (M5u).
+    // F12 manual screenshots stay available regardless.
+    if !args.autoshot || shot.done || !world.connected {
         return;
     }
     if time.elapsed_secs_f64() >= shot.at_secs {
         shot.seq += 1;
-        let path = format!("client_frame_{}.png", shot.seq);
+        let path = format!("frame_p{}_{}.png", world.my_id, shot.seq);
         commands
             .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
             .observe(bevy::render::view::screenshot::save_to_disk(path.clone()));
