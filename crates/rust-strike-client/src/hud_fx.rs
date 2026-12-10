@@ -30,6 +30,30 @@ pub struct BannerText;
 #[derive(Component)]
 pub struct DeathText;
 
+/// Overlay camera bundle. `ClearColorConfig::None` is load-bearing: a clearing
+/// camera at order > 0 wipes the 3D scene with the default clear color.
+pub fn fx_camera_bundle() -> (Camera2d, Camera) {
+    (
+        Camera2d,
+        Camera { order: 5, clear_color: ClearColorConfig::None, ..default() },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_camera_never_clears() {
+        let (_, cam) = fx_camera_bundle();
+        assert!(
+            matches!(cam.clear_color, ClearColorConfig::None),
+            "overlay camera must not clear the 3D render"
+        );
+        assert!(cam.order > 0, "overlay draws above the world camera");
+    }
+}
+
 fn load_font(fonts: &mut Assets<Font>) -> Option<Handle<Font>> {
     for p in [
         "C:/Windows/Fonts/segoeui.ttf",
@@ -53,8 +77,8 @@ pub fn draw_feedback(
     world: Res<NetWorld>,
     roots: Query<Entity, With<FxUiRoot>>,
     marks: Query<Entity, With<HitMark>>,
-    mut arcs: Query<(Entity, &mut Node, &mut BackgroundColor), With<HurtArc>>,
-    mut vign: Query<(Entity, &mut BackgroundColor), With<Vignette>>,
+    mut arcs: Query<(Entity, &mut Node, &mut BackgroundColor), (With<HurtArc>, Without<Vignette>)>,
+    mut vign: Query<&mut BackgroundColor, (With<Vignette>, Without<HurtArc>)>,
     mut banners: Query<(Entity, &mut Text, &mut TextColor), With<BannerText>>,
     mut deaths: Query<(Entity, &mut Visibility), With<DeathText>>,
     mut fonts: ResMut<Assets<Font>>,
@@ -63,7 +87,9 @@ pub fn draw_feedback(
     // One-time UI scaffolding on its own camera (order above main HUD).
     if roots.is_empty() {
         let font = load_font(&mut fonts);
-        let cam = commands.spawn((Camera2d, Camera { order: 5, ..default() })).id();
+        // Must NOT clear: a clearing UI camera at higher order would wipe the
+        // 3D render with the default clear color (the "empty blue void" bug).
+        let cam = commands.spawn(fx_camera_bundle()).id();
         let root = commands
             .spawn((
                 FxUiRoot,
@@ -201,7 +227,7 @@ pub fn draw_feedback(
     } else {
         0.0
     };
-    for (_, mut bg) in vign.iter_mut() {
+    for mut bg in vign.iter_mut() {
         *bg = BackgroundColor(Color::srgba(0.6, 0.0, 0.0, v));
     }
 
