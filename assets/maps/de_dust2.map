@@ -1,0 +1,183 @@
+// de_dust2 — blockout adaptation for modular AABB brush engine
+// Layout: T spawn (south, +z), CT spawn (north, -z), Long A (east, +x),
+// B Tunnels/Site (west, -x), Mid + Catwalk/Short (center).
+// Units: Hammer (1u ~= 1.9cm). Order: x y z (y up).
+
+map de_dust2
+
+// ======================= ground & perimeter =======================
+brush floor -2400 -64 -2000 2400 0 2200
+brush wall -2432 0 -2000 -2400 320 2200
+brush wall 2400 0 -2000 2432 320 2200
+brush wall -2432 0 2200 2432 320 2232
+brush wall -2432 0 -2032 2432 320 -2000
+
+// ======================= T SPAWN (south, +z) ======================
+// Elevated T spawn plateau (y = 64) with stairs down to T-ramp / Mid / Long
+brush floor -900 0 1500 800 64 2100
+brush wall -900 64 2068 800 240 2100
+brush wall -900 64 1500 -868 240 2100
+brush wall 768 64 1500 800 240 2100
+// T spawn cover
+brush crate -300 64 1750 -236 128 1814
+brush crate 200 64 1700 264 128 1764
+// Stairs down from T spawn towards Suicide / Mid (x -160..160)
+brush steps -160 48 1460 160 64 1500
+brush steps -160 32 1420 160 48 1460
+brush steps -160 16 1380 160 32 1420
+brush steps -160 0 1340 160 16 1380
+// Stairs down towards Outside Long (x 500..768)
+brush steps 500 48 1460 768 64 1500
+brush steps 500 32 1420 768 48 1460
+brush steps 500 16 1380 768 32 1420
+brush steps 500 0 1340 768 16 1380
+// Stairs down towards Outside Tunnels (x -868..-600)
+brush steps -868 48 1460 -600 64 1500
+brush steps -868 32 1420 -600 48 1460
+brush steps -868 16 1380 -600 32 1420
+brush steps -868 0 1340 -600 16 1380
+
+// ======================= MID & SUICIDE ============================
+// Suicide corridor walls (x -180..180, z 900..1340)
+brush wall -212 0 900 -180 220 1400
+brush wall 180 0 900 212 220 1400
+// Top Mid & Palm tree cover
+brush crate -40 0 700 24 64 764
+brush crate -40 64 700 24 128 764
+// Mid lane walls (west separates Lower Tunnels, east supports Catwalk)
+brush wall -420 0 -700 -388 260 900
+brush wall 280 0 -300 312 260 900
+// Xbox (jump-up box to Catwalk at x 140..220, z 100..180)
+brush crate 140 0 100 220 68 180
+// Mid Double Doors (north end of mid, z -700, gap x -80..10)
+brush wall -388 0 -732 -80 240 -700
+brush wall 10 0 -732 280 240 -700
+brush wall -80 140 -732 10 240 -700
+brush metal -76 0 -724 -40 136 -708
+brush metal -26 0 -724 8 136 -708
+
+// ======================= CATWALK & SHORT A ========================
+// Elevated Catwalk platform (y = 96) along east mid wall
+brush floor 280 0 -400 520 96 450
+// Steps from Top Mid up to Catwalk (z 450..690)
+brush steps 280 0 650 520 16 690
+brush steps 280 16 610 520 32 650
+brush steps 280 32 570 520 48 610
+brush steps 280 48 530 520 64 570
+brush steps 280 64 490 520 80 530
+brush steps 280 80 450 520 96 490
+// Short A turn towards A site (x 520..1100, z -550..-300)
+brush floor 520 0 -550 1100 96 -300
+brush wall 280 96 -582 1100 240 -550
+brush wall 520 96 -300 1000 240 -268
+// Short A cover boxes
+brush crate 650 96 -520 714 160 -456
+brush crate 880 96 -380 944 150 -316
+
+// ======================= B TUNNELS (Upper & Lower) ================
+// Outer west wall & roof of B Tunnels
+brush wall -1600 0 -500 -1568 220 1100
+brush wall -1568 0 1068 -700 220 1100
+brush roof -1600 220 -500 -800 236 1100
+// Inner tunnel divider
+brush wall -832 0 100 -800 220 850
+// Lower Tunnels passage to Mid (gap in mid wall at z -150..50)
+brush floor -800 0 -200 -420 0 100
+brush roof -800 180 -200 -420 196 100
+// Pillars in Upper Tunnels
+brush wall -1250 0 400 -1170 220 480
+brush wall -1250 0 50 -1170 220 130
+// B Tunnels exit into B Site (z -500, gap x -1350..-1150)
+brush wall -1568 0 -532 -1350 220 -500
+brush wall -1150 0 -532 -800 220 -500
+brush wall -1350 140 -532 -1150 220 -500
+
+// ======================= B SITE (north-west) ======================
+// Perimeter walls of B site
+brush wall -2100 0 -1700 -2068 280 -500
+brush wall -2100 0 -1732 -800 280 -1700
+// East B wall (separates B from Mid/CT) with B Doors & B Window
+brush wall -832 0 -1700 -800 280 -1350
+// B Window (sill 72, top 140, z -1350..-1220)
+brush wall -832 0 -1350 -800 72 -1220
+brush wall -832 140 -1350 -800 280 -1220
+brush wall -832 0 -1220 -800 280 -950
+// B Double Doors (gap z -950..-820)
+brush wall -832 140 -950 -800 280 -820
+brush metal -824 0 -946 -808 136 -900
+brush metal -824 0 -870 -808 136 -824
+brush wall -832 0 -820 -800 280 -500
+// B Site platform & iconic cover (Double stack, Car/Fence, Back Plat)
+brush floor -2068 0 -1700 -1500 48 -1350
+brush steps -1500 0 -1550 -1460 24 -1350
+brush steps -1500 24 -1550 -1480 48 -1350
+brush crate -1350 0 -1150 -1286 64 -1086
+brush crate -1350 64 -1150 -1286 128 -1086
+brush metal -1750 0 -900 -1620 68 -820
+brush crate -1150 0 -1550 -1086 64 -1486
+
+// ======================= LONG A & LONG DOORS ======================
+// Long House (building with double doors at z 750..950, x 850..1250)
+brush wall 850 0 750 882 220 1050
+brush wall 1250 0 750 1282 220 1050
+brush roof 850 220 750 1282 236 1050
+// Long House exit doors (north wall z 750, gap x 1000..1120)
+brush wall 882 0 750 1000 220 782
+brush wall 1120 0 750 1250 220 782
+brush wall 1000 140 750 1120 220 782
+// Long A corridor (x 1000..1950, z -900..750)
+brush wall 1950 0 -1700 1982 280 800
+brush wall 1000 0 -268 1350 280 500
+// Blue dumpster / container at Long corner
+brush metal 1020 0 250 1140 96 420
+// Pit cover barrier (east side of Long)
+brush wall 1650 0 150 1950 56 190
+brush wall 1650 0 190 1682 56 550
+
+// ======================= A SITE & CT SPAWN ========================
+// Elevated A Site platform (y = 96, x 1100..1950, z -1700..-1050)
+brush floor 1100 0 -1700 1950 96 -1050
+// A Ramp from Long A up to A Site (z -1050..-810)
+brush steps 1450 0 -850 1950 16 -810
+brush steps 1450 16 -890 1950 32 -850
+brush steps 1450 32 -930 1950 48 -890
+brush steps 1450 48 -970 1950 64 -930
+brush steps 1450 64 -1010 1950 80 -970
+brush steps 1450 80 -1050 1950 96 -1010
+// A Site cover (Triple box, Default box, Goose corner)
+brush crate 1420 96 -1350 1484 160 -1286
+brush crate 1420 160 -1350 1484 224 -1286
+brush crate 1484 96 -1350 1548 160 -1286
+brush crate 1220 96 -1250 1284 160 -1186
+brush wall 1820 96 -1700 1950 220 -1668
+// CT Spawn area (under A site overhang / north lane x -800..1100, z -1700..-1100)
+brush wall -800 0 -1732 1100 280 -1700
+brush wall 1068 0 -1700 1100 112 -1350
+// CT ramp up to A site (x 900..1100, z -1350..-1150)
+brush steps 900 0 -1350 940 24 -1150
+brush steps 940 24 -1350 980 48 -1150
+brush steps 980 48 -1350 1020 72 -1150
+brush steps 1020 72 -1350 1060 96 -1150
+// CT Mid / Scout cover boxes
+brush metal -250 0 -1250 -130 88 -1160
+brush crate 150 0 -1400 214 64 -1336
+
+// ======================= ZONES ====================================
+zone siteA 1120 96 -1680 1850 256 -1100
+zone siteB -2050 0 -1680 -1150 256 -950
+zone buyT -650 64 1600 550 256 2050
+zone buyCT -350 0 -1680 350 256 -1300
+
+// ======================= SPAWNS ===================================
+// T faces north (-Z): yaw -90; CT faces south (+Z): yaw +90
+spawn T -200 64 1850 -90
+spawn T 0 64 1850 -90
+spawn T 200 64 1850 -90
+spawn T -100 64 1950 -90
+spawn T 100 64 1950 -90
+
+spawn CT -150 0 -1500 90
+spawn CT 0 0 -1500 90
+spawn CT 150 0 -1500 90
+spawn CT -75 0 -1600 90
+spawn CT 75 0 -1600 90

@@ -1,0 +1,193 @@
+// de_mirage — blockout adaptation for modular AABB brush engine
+// Layout: T spawn (south, +z), CT spawn (north, -z), Site A (east, +x),
+// Site B (west, -x), Mid + Window + Connector + Underpass (center).
+// Units: Hammer (1u ~= 1.9cm). Order: x y z (y up).
+
+map de_mirage
+
+// ======================= ground & perimeter =======================
+brush floor -2400 -64 -2000 2400 0 2200
+brush wall -2432 0 -2000 -2400 340 2200
+brush wall 2400 0 -2000 2432 340 2200
+brush wall -2432 0 2200 2432 340 2232
+brush wall -2432 0 -2032 2432 340 -2000
+
+// ======================= T SPAWN & T-RAMP =========================
+// T Spawn yard (south, z 1300..2100)
+brush wall -900 0 2068 1100 260 2100
+brush wall -900 0 1300 -868 260 2100
+brush wall 1068 0 1300 1100 260 2100
+// T Spawn archway pillars & cover
+brush crate -350 0 1650 -286 64 1714
+brush crate 450 0 1550 514 64 1614
+
+// T-Ramp & Palace entrance hall (east, x 800..1500, z 400..1300)
+brush wall 1468 0 400 1500 280 1400
+brush roof 800 260 400 1500 276 1100
+// Stairs up to Palace (x 1250..1468, z 600..900, rising to y=128)
+brush steps 1250 0 862 1468 16 900
+brush steps 1250 16 824 1468 32 862
+brush steps 1250 32 786 1468 48 824
+brush steps 1250 48 748 1468 64 786
+brush steps 1250 64 710 1468 80 748
+brush steps 1250 80 672 1468 96 710
+brush steps 1250 96 634 1468 112 672
+brush steps 1250 112 596 1468 128 634
+
+// ======================= A PALACE (2nd floor) =====================
+// Elevated Palace corridor (y = 128, x 1250..1550, z -600..600)
+brush floor 1250 0 -600 1550 128 600
+brush wall 1518 128 -600 1550 280 600
+brush wall 1250 128 -250 1282 280 600
+brush roof 1250 280 -600 1550 296 600
+// Palace pillars & Balcony overhang (z -600..-350)
+brush wall 1350 128 -200 1410 280 -140
+brush floor 1120 116 -600 1250 128 -350
+brush wall 1120 128 -600 1140 168 -350
+
+// ======================= A SITE (north-east) ======================
+// A Main entrance (from T-Ramp at z 400, x 850..1200)
+brush wall 818 0 -100 850 260 600
+// Tetris & Stairs/Sandwich area (x 850..1200, z -200..300)
+brush crate 860 0 120 924 64 184
+brush crate 860 64 120 924 128 184
+brush crate 924 0 120 988 64 184
+brush crate 860 0 56 924 64 120
+// Stairs up to A Site / Connector exit (x 750..950, z -450..-200)
+brush steps 750 0 -240 950 16 -200
+brush steps 750 16 -280 950 32 -240
+brush steps 750 32 -320 950 48 -280
+brush steps 750 48 -360 950 64 -320
+// A Site main floor & Firebox / Triple / Default cover
+brush wall 1518 0 -1600 1550 280 -600
+brush wall 700 0 -1632 1550 280 -1600
+// Triple box (x 1150..1280, z -950..-820)
+brush crate 1150 0 -950 1214 64 -886
+brush crate 1150 64 -950 1214 128 -886
+brush crate 1214 0 -950 1278 64 -886
+// Default & Firebox
+brush crate 1050 0 -1250 1114 64 -1186
+brush crate 1380 0 -1350 1444 64 -1286
+brush crate 1380 64 -1350 1444 128 -1286
+// Ticket booth (CT entrance to A at x 700..860, z -1550..-1380)
+brush wall 700 0 -1550 860 128 -1380
+brush roof 700 128 -1570 880 140 -1360
+
+// ======================= MID, WINDOW & CONNECTOR ==================
+// Mid open yard (x -450..450, z -500..1100)
+// Top Mid boxes (T side cover at z 750..900)
+brush crate 120 0 780 184 64 844
+brush crate 120 64 780 184 128 844
+brush crate 184 0 780 248 64 844
+// Mid Boxes (center cover at x -60..40, z 200..320)
+brush crate -60 0 200 4 64 264
+brush crate -60 64 200 4 128 264
+brush crate -60 0 264 4 64 328
+
+// Connector (links Mid to A Site, x 450..750, z -650..-100)
+brush wall 418 0 -650 450 240 -100
+brush wall 718 0 -650 750 240 -360
+brush wall 450 0 -132 600 240 -100
+// Connector stairs rising north-to-south towards A
+brush steps 450 0 -300 718 16 -260
+brush steps 450 16 -260 718 32 -220
+brush steps 450 32 -220 718 48 -180
+brush steps 450 48 -180 718 64 -140
+
+// Sniper's Nest / Window (north end of Mid, x -250..200, z -850..-550)
+brush floor -250 0 -850 200 72 -550
+brush wall -282 0 -850 -250 240 -550
+brush wall 200 0 -850 232 240 -550
+// Window opening facing Mid (z -582..-550, sill 104, top 180)
+brush wall -250 0 -582 200 104 -550
+brush wall -250 180 -582 200 240 -550
+brush wall -250 104 -582 -100 180 -550
+brush wall 60 104 -582 200 180 -550
+brush roof -282 240 -850 232 256 -550
+
+// Underpass (tunnel under Short/Window linking Mid to B Apts, x -750..-350)
+brush wall -382 0 -550 -350 200 400
+brush roof -750 140 -550 -350 156 150
+
+// ======================= SHORT (CATWALK) & LADDER ROOM ============
+// Catwalk from Mid to B Site (x -850..-282, z -850..-600)
+brush floor -850 0 -850 -282 64 -600
+brush wall -850 64 -632 -282 112 -600
+// Steps from Mid up to Catwalk (z -600..-450)
+brush steps -550 0 -490 -382 16 -450
+brush steps -550 16 -530 -382 32 -490
+brush steps -550 32 -570 -382 48 -530
+brush steps -550 48 -600 -382 64 -570
+// B Short Arches (separating Catwalk from B Site at x -882..-850)
+brush wall -882 64 -850 -850 240 -750
+brush wall -882 64 -650 -850 240 -600
+brush wall -882 180 -750 -850 240 -650
+
+// ======================= B APARTMENTS (west) ======================
+// B Apts corridor (2nd floor y=96, x -1650..-1300, z -500..900)
+brush floor -1650 0 -500 -1300 96 900
+brush wall -1682 0 -500 -1650 260 900
+brush wall -1300 0 -500 -1268 260 900
+brush roof -1682 260 -500 -1268 276 900
+// Stairs from T-side / Underpass up to B Apts (z 900..1150)
+brush steps -1650 0 1110 -1300 16 1150
+brush steps -1650 16 1070 -1300 32 1110
+brush steps -1650 32 1030 -1300 48 1070
+brush steps -1650 48 990 -1300 64 1030
+brush steps -1650 64 950 -1300 80 990
+brush steps -1650 80 900 -1300 96 950
+// B Apts window overlooking B Site (z -532..-500, x -1550..-1400)
+brush wall -1650 96 -532 -1550 260 -500
+brush wall -1400 96 -532 -1300 260 -500
+brush wall -1550 96 -532 -1400 136 -500
+brush wall -1550 210 -532 -1400 260 -500
+
+// ======================= B SITE (north-west) ======================
+// B Site yard (x -1950..-882, z -1650..-500)
+brush wall -1982 0 -1650 -1950 280 -500
+brush wall -1982 0 -1682 -882 280 -1650
+// Van / Car jump-up below B Apts (x -1600..-1420, z -750..-600)
+brush metal -1600 0 -750 -1420 56 -600
+brush metal -1540 56 -750 -1420 92 -600
+// B Site Pillar & Default box
+brush wall -1450 0 -1150 -1350 220 -1050
+brush crate -1350 0 -1120 -1286 64 -1056
+// Bench / Forest / Edward cover (north-west corner)
+brush wall -1950 0 -1450 -1780 64 -1418
+brush crate -1880 0 -1620 -1816 64 -1556
+// Market / Kitchen building (east of B Site, x -1150..-850, z -1650..-1100)
+brush wall -1182 0 -1650 -1150 240 -1350
+brush wall -1182 0 -1230 -1150 240 -1100
+brush wall -1182 140 -1350 -1150 240 -1230
+brush roof -1182 240 -1650 -850 256 -1100
+// Market Window facing B Site (z -1132..-1100, x -1050..-940)
+brush wall -1150 0 -1132 -1050 240 -1100
+brush wall -940 0 -1132 -850 240 -1100
+brush wall -1050 0 -1132 -940 72 -1100
+brush wall -1050 148 -1132 -940 240 -1100
+
+// ======================= CT SPAWN (north, -z) =====================
+// CT Spawn corridor linking Market (B) and Ticket (A) (z -1850..-1650)
+brush wall -1150 0 -1882 850 280 -1850
+brush crate -200 0 -1780 -136 64 -1716
+brush crate 250 0 -1750 314 64 -1686
+
+// ======================= ZONES ====================================
+zone siteA 980 0 -1450 1480 256 -800
+zone siteB -1850 0 -1550 -1220 256 -850
+zone buyT -550 0 1550 750 256 2020
+zone buyCT -450 0 -1840 450 256 -1500
+
+// ======================= SPAWNS ===================================
+// T faces north (-Z): yaw -90; CT faces south (+Z): yaw +90
+spawn T -100 0 1850 -90
+spawn T 100 0 1850 -90
+spawn T 300 0 1850 -90
+spawn T 0 0 1950 -90
+spawn T 200 0 1950 -90
+
+spawn CT -150 0 -1750 90
+spawn CT 0 0 -1750 90
+spawn CT 150 0 -1750 90
+spawn CT -75 0 -1800 90
+spawn CT 75 0 -1800 90
